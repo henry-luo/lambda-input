@@ -1340,6 +1340,21 @@ TEST_F(ModelInputTest, TransmissionVolumeAndIorPreserveTheirFactorsAndIndependen
     static_roundtrips(source,check);
 }
 
+TEST_F(ModelInputTest, TransmissionAndAlphaBlendSurviveGltfRoundTrips) {
+    Input* file=load_scene_asset("test/scene3d/assets/fidelity/glass.gltf","text");ASSERT_NE(file,nullptr);
+    const char* text=file->root.get_string()->chars;const char* field=strstr(text,"\"pbrMetallicRoughness\"");ASSERT_NE(field,nullptr);
+    StrBuf* changed=strbuf_new();strbuf_append_str_n(changed,text,field-text);
+    strbuf_append_str(changed,"\"alphaMode\": \"BLEND\", ");strbuf_append_str(changed,field);
+    Input* source=parse(changed->str,"scene3d-asset","glass.gltf");strbuf_free(changed);
+    ASSERT_NE(source,nullptr);ASSERT_FALSE(source->parse_failed)<<source->parse_error_message;
+    static_roundtrips(source,[](Input* input) {
+        ElementReader root(input->root),material=root.findChildElement("resources").findChildElement("material");
+        EXPECT_STREQ(material.get_attr("alpha-mode").cstring(),"blend");
+        EXPECT_DOUBLE_EQ(material.get_attr("transmission").asFloat(),.4);
+        EXPECT_NEAR(material.get_attr("opacity").asFloat(),.5,1e-6);
+    });
+}
+
 TEST_F(ModelInputTest, TransmissionRejectsMalformedVolumeIorAndTextureProperties) {
     Input* file=load_scene_asset("test/scene3d/assets/fidelity/glass.gltf","text");ASSERT_NE(file,nullptr);
     const ModelMutation cases[]={

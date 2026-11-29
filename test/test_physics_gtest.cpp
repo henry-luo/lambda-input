@@ -3,6 +3,103 @@
 #include "lib/physics/physics_math.h"
 #include "lib/physics/physics_geometry.h"
 #include "lib/arraylist.hpp"
+#include "lambda/core/physics_scene.hpp"
+#include <stdio.h>
+#include <string.h>
+
+struct PhysicsSceneFixtureNode {
+    const char *tag, *id, *type, *body_a, *body_b;
+    PhysicsSceneFixtureNode* children;
+    size_t count;
+    const char *shape, *groups, *physics;
+};
+static const char* physics_fixture_tag(void* node) { return ((PhysicsSceneFixtureNode*)node)->tag; }
+static ItemReader physics_fixture_field(void*, const char*) { return ItemReader(); }
+static size_t physics_fixture_count(void* node) { return ((PhysicsSceneFixtureNode*)node)->count; }
+static void* physics_fixture_child(void* node, size_t index) { return &((PhysicsSceneFixtureNode*)node)->children[index]; }
+static const char* physics_fixture_text(void* node, const char* key) {
+    auto* value = (PhysicsSceneFixtureNode*)node;
+    if (!strcmp(key, "id")) return value->id;
+    if (!strcmp(key, "type")) return value->type;
+    if (!strcmp(key, "body-a")) return value->body_a;
+    if (!strcmp(key, "body-b")) return value->body_b;
+    if (!strcmp(key, "shape")) return value->shape;
+    if (!strcmp(key, "groups")) return value->groups;
+    if (!strcmp(key, "physics")) return value->physics;
+    return nullptr;
+}
+static PhysicsSceneSource physics_fixture_source() {
+    return {physics_fixture_tag, physics_fixture_field, physics_fixture_count, physics_fixture_child, physics_fixture_text};
+}
+
+TEST(PhysicsSceneCompile, IndexesLargeScenesAndRejectsDuplicateIds) {
+    const size_t count = 1500;
+    PhysicsSceneFixtureNode nodes[count] = {};
+    char names[count][24];
+    for (size_t i = 0; i < count; i++) {
+        snprintf(names[i], sizeof(names[i]), "visual-%zu", i);
+        nodes[i].tag = "mesh"; nodes[i].id = names[i];
+    }
+    PhysicsSceneFixtureNode root = {"scene3d", nullptr, nullptr, nullptr, nullptr, nodes, count};
+    PhysicsScene scene;
+    ASSERT_TRUE(physics_scene_compile(&scene, physics_fixture_source(), &root)) << scene.diagnostic;
+    ASSERT_EQ(scene.ids.size(), count);
+    EXPECT_STREQ(physics_scene_id(scene, scene.ids[count - 1].identity), names[count - 1]);
+    nodes[count - 1].id = names[0];
+    EXPECT_FALSE(physics_scene_compile(&scene, physics_fixture_source(), &root));
+    EXPECT_STREQ(scene.diagnostic, "physics: duplicate scene ID");
+}
+
+TEST(PhysicsSceneCompile, ResolvesForwardReferencesAndRejectsUnknownBodies) {
+    PhysicsSceneFixtureNode nodes[] = {
+        {"physics", nullptr, nullptr, nullptr, nullptr, nullptr, 0},
+        {"joint", "hinge", "fixed", "first", "second", nullptr, 0},
+        {"rigid-body", "first", "fixed", nullptr, nullptr, nullptr, 0},
+        {"rigid-body", "second", "dynamic", nullptr, nullptr, nullptr, 0},
+    };
+    PhysicsSceneFixtureNode root = {"scene3d", nullptr, nullptr, nullptr, nullptr, nodes, 4};
+    PhysicsScene scene;
+    ASSERT_TRUE(physics_scene_compile(&scene, physics_fixture_source(), &root)) << scene.diagnostic;
+    ASSERT_EQ(scene.joints.size(), 1u);
+    EXPECT_STREQ(physics_scene_id(scene, scene.joints[0].body_a), "first");
+    EXPECT_STREQ(physics_scene_id(scene, scene.joints[0].body_b), "second");
+    nodes[1].body_b = "missing";
+    EXPECT_FALSE(physics_scene_compile(&scene, physics_fixture_source(), &root));
+    EXPECT_STREQ(scene.diagnostic, "physics: joint requires an ID and named body-a/body-b");
+}
+
+TEST(PhysicsSceneCompile, AcceptsStructuredDomCollisionGroups) {
+    PhysicsSceneFixtureNode collider = {"collider", "shape", nullptr, nullptr, nullptr, nullptr, 0,
+        "box", "{\"membership\":2,\"filter\":5}"};
+    PhysicsSceneFixtureNode nodes[] = {
+        {"physics", nullptr, nullptr, nullptr, nullptr, nullptr, 0},
+        {"rigid-body", "body", "fixed", nullptr, nullptr, &collider, 1},
+    };
+    PhysicsSceneFixtureNode root = {"scene3d", nullptr, nullptr, nullptr, nullptr, nodes, 2};
+    PhysicsScene scene;
+    ASSERT_TRUE(physics_scene_compile(&scene, physics_fixture_source(), &root)) << scene.diagnostic;
+    ASSERT_EQ(scene.colliders.size(), 1u);
+    EXPECT_EQ(scene.colliders[0].membership, 2u);
+    EXPECT_EQ(scene.colliders[0].filter, 5u);
+    collider.groups = "{\"membership\":-1,\"filter\":5}";
+    EXPECT_FALSE(physics_scene_compile(&scene, physics_fixture_source(), &root));
+    collider.groups = "{invalid}";
+    EXPECT_FALSE(physics_scene_compile(&scene, physics_fixture_source(), &root));
+}
+
+TEST(PhysicsSceneCompile, AcceptsStructuredDomPhysicsMetadata) {
+    PhysicsSceneFixtureNode nodes[] = {
+        {"physics", nullptr, nullptr, nullptr, nullptr, nullptr, 0},
+        {"group", "visual", nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr,
+            "{\"id\":\"body\",\"type\":\"fixed\",\"colliders\":[{\"id\":\"shape\",\"shape\":\"box\",\"groups\":{\"membership\":3,\"filter\":7}}]}"},
+    };
+    PhysicsSceneFixtureNode root = {"scene3d", nullptr, nullptr, nullptr, nullptr, nodes, 2};
+    PhysicsScene scene;
+    ASSERT_TRUE(physics_scene_compile(&scene, physics_fixture_source(), &root)) << scene.diagnostic;
+    ASSERT_EQ(scene.colliders.size(), 1u);
+    EXPECT_EQ(scene.colliders[0].membership, 3u);
+    EXPECT_EQ(scene.colliders[0].filter, 7u);
+}
 
 struct PhysicsTest : testing::Test {
     PhysicsBodyDesc bodies[4]={};PhysicsColliderDesc colliders[4]={};PhysicsDesc desc={};

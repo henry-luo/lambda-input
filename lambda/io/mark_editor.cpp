@@ -274,6 +274,23 @@ void mark_editor_destroy(MarkEditor* editor) {
 bool MarkEditor::dom_relink_children(Element* parent_elem) {
     DomElement* parent = element_to_dom_element(parent_elem);
     if (!parent) return false;
+    // an append with an unchanged backed prefix needs no sibling reconstruction.
+    if (parent_elem->length > 0) {
+        DomNode* existing = parent->first_child;
+        int64_t i = 0;
+        for (; i < parent_elem->length - 1 && existing; i++, existing = existing->next_sibling) {
+            if (existing->parent != parent ||
+                (existing->is_element() && existing->as_element()->is_synthetic()) ||
+                !dom_backing_item_matches(parent_elem->items[i], existing)) break;
+        }
+        Item appended = parent_elem->items[parent_elem->length - 1];
+        if (i == parent_elem->length - 1 && !existing && get_type_id(appended) == LMD_TYPE_ELEMENT) {
+            DomElement* child = mark_editor_lookup_ui_element_child(parent, appended.element);
+            if (child && child->doc == parent->doc && !child->parent &&
+                dom_element_to_element(child) == appended.element &&
+                dom_append_to_sibling_chain(parent, child)) return true;
+        }
+    }
     DomNode* old_first = parent->first_child;
     ArrayList* old_nodes = arraylist_new(8);
     ArrayList* relinked_nodes = arraylist_new((int)parent_elem->length);
@@ -1373,13 +1390,17 @@ Item MarkEditor::publish_child_edit(Element* old_elmt, const Array* edited, bool
     target->length = edited->length;
     target->capacity = edited->capacity;
     target->extra = edited->extra;
-    if (mode_ == EDIT_MODE_INLINE && ui_mode_ && relink && !dom_relink_children(target)) {
-        // selection failed before committing any sibling links.
-        target->items = previous.items;
-        target->length = previous.length;
-        target->capacity = previous.capacity;
-        target->extra = previous.extra;
-        return ItemError;
+    if (mode_ == EDIT_MODE_INLINE && ui_mode_ && relink) {
+        // relinking checks many sibling identities; share the ownership walk within this edit.
+        DomNodeValidationScope validation(ui_document_);
+        if (!dom_relink_children(target)) {
+            // selection failed before committing any sibling links.
+            target->items = previous.items;
+            target->length = previous.length;
+            target->capacity = previous.capacity;
+            target->extra = previous.extra;
+            return ItemError;
+        }
     }
     return {.element = target};
 }

@@ -303,9 +303,7 @@ struct GltfExport {
         const char* alpha = text(e, "alpha-mode");
         bool blend = alpha ? !strcmp(alpha, "blend") : rgba[3] < 1 || (e.get_attr("transparent").isBool() && e.get_attr("transparent").asBool());
         bool mask = alpha && !strcmp(alpha, "mask");
-        if(physical&&(!e.get_attr("transmission").isNull()||maps[SCENE_MAP_TRANSMISSION]>=0)&&blend) {
-            fail("transmission requires opaque or masked coverage");return -1;
-        }
+        // glTF alpha coverage is independent of the physical transmission factor.
         const char* side = text(e, "side");
         int index; StrBuf* m = begin(MATERIALS, &index);
         strbuf_append_str(m, "{");

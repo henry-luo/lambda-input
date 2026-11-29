@@ -8,6 +8,7 @@
 #include "lambda/input/css/dom_svg_context.h"
 #include "lambda/input/input.hpp"
 #include "lambda/io/mark_builder.hpp"
+#include "lambda/io/mark_editor.hpp"
 #include "lambda/core/mark_reader.hpp"
 #include "lib/mem.h"
 #if defined(__unix__) || defined(__APPLE__)
@@ -629,6 +630,57 @@ TEST(InputDomNativeTest, CreatesDetachedBackedElementsWithDocumentNamespaces) {
     EXPECT_STREQ(xml->tag_name(), "B");
     EXPECT_STREQ(dom_element_namespace_uri(xml), "");
     EXPECT_NE(dom_element_backing(xml), nullptr);
+    dom_document_destroy(document);
+    pool_destroy(pool);
+}
+
+TEST(InputDomNativeTest, AppendingBackedChildrenPreservesIdentityAndDomOnlySiblings) {
+    Pool* pool = pool_create();
+    ASSERT_NE(pool, nullptr);
+    Input* input = Input::create(pool);
+    ASSERT_NE(input, nullptr);
+    input->ui_mode = true;
+    DomDocument* document = dom_document_create(input);
+    ASSERT_NE(document, nullptr);
+    DomElement* parent = dom_create_backed_element_identity(document, "div", nullptr, false);
+    ASSERT_NE(parent, nullptr);
+    document->root = lam::up(parent);
+    DomElement* children[64] = {};
+    for (int i = 0; i < 64; i++) {
+        children[i] = dom_create_backed_element_identity(document, "span", nullptr, false);
+        ASSERT_NE(children[i], nullptr);
+        ASSERT_TRUE(parent->append_child(children[i]));
+        ASSERT_TRUE(dom_child_links_valid(parent));
+    }
+    DomNode* cursor = parent->first_child;
+    for (int i = 0; i < 64; i++, cursor = cursor->next_sibling) {
+        ASSERT_EQ(cursor, children[i]);
+        EXPECT_EQ(dom_backed_node_index(parent, cursor), i);
+    }
+    ASSERT_EQ(cursor, nullptr);
+    MarkBuilder builder(input);
+    Item backing = builder.element("!--").child(builder.createStringItem("anchor")).final();
+    DomComment* comment = dom_comment_create_detached(backing.element, document);
+    ASSERT_NE(comment, nullptr);
+    ASSERT_TRUE(parent->DomNode::append_child(comment));
+    DomElement* tail = dom_create_backed_element_identity(document, "b", nullptr, false);
+    ASSERT_NE(tail, nullptr);
+    ASSERT_TRUE(parent->append_child(tail));
+    EXPECT_EQ(children[63]->next_sibling, comment);
+    EXPECT_EQ(comment->next_sibling, tail);
+    EXPECT_EQ(parent->last_child, tail);
+    EXPECT_TRUE(dom_child_links_valid(parent));
+    {
+        MarkEditor editor(document, EDIT_MODE_INLINE);
+        Item duplicate = editor.dom_append_child({.element = dom_element_backing(parent)},
+                                                  {.element = dom_element_backing(tail)});
+        ASSERT_NE(duplicate.element, nullptr);
+        EXPECT_EQ(comment->next_sibling, tail);
+        EXPECT_NE(parent->last_child, tail);
+        EXPECT_NE(dom_element_backing(parent)->items[65].element,
+                  dom_element_backing(parent)->items[64].element);
+        EXPECT_TRUE(dom_child_links_valid(parent));
+    }
     dom_document_destroy(document);
     pool_destroy(pool);
 }

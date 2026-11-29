@@ -68,7 +68,7 @@ DomElement* dom_create_backed_element_identity(DomDocument* document,
 
 static const int MAX_DOM_BUILD_DEPTH = 512;
 
-static bool dom_backing_item_matches(Item item, DomNode* child) {
+bool dom_backing_item_matches(Item item, DomNode* child) {
     TypeId type = get_type_id(item);
     if (child->is_element())
         return type == LMD_TYPE_ELEMENT && item.element == dom_element_to_element(child->as_element());

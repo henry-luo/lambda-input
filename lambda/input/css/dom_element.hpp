@@ -1993,6 +1993,7 @@ DomElement* dom_element_create(DomDocument* doc, const char* tag_name, Element* 
 DomElement* dom_create_backed_element_identity(DomDocument* document, const char* tag,
                                                const char* namespace_uri, bool qualified);
 // A DOM-only or already-retired child has no Mark slot; -1 does not mean it is unlinked.
+bool dom_backing_item_matches(Item item, DomNode* child);
 int64_t dom_backed_node_index(DomElement* parent, DomNode* child);
 int64_t dom_backed_insertion_index(DomElement* parent, DomNode* reference);
 // Backing-only operations: callers prepare the authored parent and publish mutation effects.

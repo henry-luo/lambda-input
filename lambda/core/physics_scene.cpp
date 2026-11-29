@@ -1,5 +1,8 @@
 #include "physics_scene.hpp"
+#include "lambda/input/input.hpp"
+#include "lambda/input/input-parsers.h"
 #include "lib/physics/physics_math.h"
+#include "lib/hashmap_typed.hpp"
 #include "lib/str.h"
 #include "lib/string.h"
 #include <string.h>
@@ -13,10 +16,22 @@ static const char* physics_text(ItemReader item) {
 }
 // DOM text lives in a call-local pool; retained descriptors only contain copied numeric data.
 static ItemReader physics_source_field(PhysicsScene* scene,const PhysicsSceneSource& source,void* node,const char* key,Pool* scratch) {
-    ItemReader value=source.field(node,key);if(!value.isNull()||!source.text)return value;
-    const char* text=source.text(node,key);if(!text)return value;
-    String* copy=create_string(scratch,text);if(!copy){physics_scene_fail(scene,"physics: source allocation failed");return ItemReader();}
-    return ItemReader(Item{.item=s2it(copy)}.to_const());
+    ItemReader value=source.field(node,key);
+    if(value.isNull()&&source.text) {
+        const char* text=source.text(node,key);if(!text)return value;
+        String* copy=create_string(scratch,text);if(!copy){physics_scene_fail(scene,"physics: source allocation failed");return ItemReader();}
+        value=ItemReader(Item{.item=s2it(copy)}.to_const());
+    }
+    // structured DOM attributes carry JSON text; keep parsed values in the compile's scratch pool.
+    if(value.isString()&&(!strcmp(key,"groups")||!strcmp(key,"physics"))) {
+        String* text=value.asString();Input* input=Input::create(scratch);bool valid=false;
+        if(!input){physics_scene_fail(scene,"physics: source allocation failed");return ItemReader();}
+        if(strlen(text->chars)==text->len) {
+            Item parsed=parse_json_to_item_strict(input,text->chars,&valid);
+            if(valid&&get_type_id(parsed)==LMD_TYPE_MAP)return ItemReader(parsed.to_const());
+        }
+    }
+    return value;
 }
 bool physics_scene_real(ItemReader item,double fallback,double* result) {
     if(item.isString()){const char* cursor=item.asString()->chars;double extra;return str_next_double(&cursor,result)==1&&str_next_double(&cursor,&extra)==0;}
@@ -55,23 +70,36 @@ template<class Read> static bool physics_pose(Read read,PhysicsPose* pose,bool r
     }
     return pqnorm(&pose->rotation);
 }
-static uint64_t physics_identifier(PhysicsScene* scene,const char* text,void* node) {
+struct PhysicsIdIndexEntry {uint64_t identity;size_t slot;};
+using PhysicsIdIndex = TypedHashMap<PhysicsIdIndexEntry,
+    HashMapIntegralMemberKeyOps<PhysicsIdIndexEntry, &PhysicsIdIndexEntry::identity>>;
+static uint64_t physics_id_hash(const char* text) {
+    uint64_t identity=UINT64_C(14695981039346656037);
+    for(const unsigned char* p=(const unsigned char*)text;*p;p++){identity^=*p;identity*=UINT64_C(1099511628211);}
+    return identity?identity:1;
+}
+static uint64_t physics_identifier(PhysicsScene* scene,PhysicsIdIndex* index,const char* text,void* node) {
     if(scene->ids.size()>=8192){physics_scene_fail(scene,"physics: ID quota exceeded");return 0;}
     if(!text||!*text||strlen(text)>=128){physics_scene_fail(scene,"physics: requires a nonempty ID shorter than 128 bytes");return 0;}
-    for(auto& id:scene->ids)if(!strcmp(id.id,text)){physics_scene_fail(scene,"physics: duplicate scene ID");return 0;}
-    PhysicsBinding id={};strcpy(id.id,text);id.node=node;id.identity=UINT64_C(14695981039346656037);
-    for(const unsigned char* p=(const unsigned char*)text;*p;p++){id.identity^=*p;id.identity*=UINT64_C(1099511628211);}
-    if(!id.identity)id.identity=1;
-    for(const auto& other:scene->ids)if(other.identity==id.identity){physics_scene_fail(scene,"physics: ID hash collision");return 0;}
-    if(!scene->ids.append(id)){physics_scene_fail(scene,"physics: ID allocation failed");return 0;}return id.identity;
+    PhysicsBinding id={};strcpy(id.id,text);id.node=node;id.identity=physics_id_hash(text);
+    PhysicsIdIndexEntry key={id.identity,scene->ids.size()};
+    if(const auto* prior=index->get(key)) {
+        physics_scene_fail(scene,!strcmp(scene->ids[prior->slot].id,text)?"physics: duplicate scene ID":"physics: ID hash collision");return 0;
+    }
+    if(!scene->ids.append(id)){physics_scene_fail(scene,"physics: ID allocation failed");return 0;}
+    index->set(key);
+    if(index->oom()){physics_scene_fail(scene,"physics: ID allocation failed");return 0;}
+    return id.identity;
 }
 const char* physics_scene_id(const PhysicsScene& scene,uint64_t identity) {
     for(const auto& id:scene.ids)if(id.identity==identity)return id.id;return "";
 }
-static uint64_t physics_reference(const PhysicsScene& scene,const char* name) {
-    if(name)for(const auto& id:scene.ids)if(!strcmp(id.id,name))return id.identity;return 0;
+static uint64_t physics_reference(const PhysicsScene& scene,PhysicsIdIndex* index,const char* name) {
+    if(!name)return 0;
+    PhysicsIdIndexEntry key={physics_id_hash(name),0};const auto* found=index->get(key);
+    return found&&!strcmp(scene.ids[found->slot].id,name)?key.identity:0;
 }
-template<class Read> static bool physics_ragdoll(PhysicsScene* scene,Read read,void* node,uint64_t identity) {
+template<class Read> static bool physics_ragdoll(PhysicsScene* scene,PhysicsIdIndex* index,Read read,void* node,uint64_t identity) {
     PhysicsRagdollDesc desc={};desc.node=node;desc.identity=identity;
     ItemReader requested=read("mode");const char* mode=physics_text(requested);
     if(!requested.isNull()&&!mode)return physics_scene_fail(scene,"physics: invalid ragdoll mode");
@@ -82,7 +110,7 @@ template<class Read> static bool physics_ragdoll(PhysicsScene* scene,Read read,v
     if(!identity||scene->ragdolls.size()>=16||!physics_scene_real(read("recovery-duration"),.5,&desc.recovery_duration)||
         desc.recovery_duration<=0||desc.recovery_duration>60)return physics_scene_fail(scene,"physics: ragdoll requires an ID and recovery duration within (0,60]");
     auto append=[&](const char* name){
-        uint64_t bone=physics_reference(*scene,name);
+        uint64_t bone=physics_reference(*scene,index,name);
         if(!bone||desc.count>=64)return false;
         desc.bones[desc.count++]={bone,SIZE_MAX};return true;
     };
@@ -102,13 +130,13 @@ template<class Read> static bool physics_ragdoll(PhysicsScene* scene,Read read,v
     return desc.count&&scene->ragdolls.append(desc)||physics_scene_fail(scene,"physics: ragdoll requires bones or allocation failed");
 }
 // index once before compiling bodies so forward references share the existing scene ID namespace.
-static bool physics_index(PhysicsScene* scene,const PhysicsSceneSource& source,void* node,const char* parent,unsigned depth,size_t* nodes,Pool* scratch) {
+static bool physics_index(PhysicsScene* scene,PhysicsIdIndex* index,const PhysicsSceneSource& source,void* node,const char* parent,unsigned depth,size_t* nodes,Pool* scratch) {
     if(depth>64||++*nodes>8192)return physics_scene_fail(scene,"physics: scene quota exceeded");
     auto read=[&](const char* key){return physics_source_field(scene,source,node,key,scratch);};
     const char* tag=source.tag(node),*id=physics_text(read("id"));
-    if(id&&!physics_identifier(scene,id,node))return false;
+    if(id&&!physics_identifier(scene,index,id,node))return false;
     ItemReader metadata=read("physics");
-    if(!metadata.isNull()&&(!metadata.isMap()||!physics_identifier(scene,physics_text(metadata.asMap().get("id")),node)))return false;
+    if(!metadata.isNull()&&(!metadata.isMap()||!physics_identifier(scene,index,physics_text(metadata.asMap().get("id")),node)))return false;
     if(!strcmp(tag,"collision-geometry")) {
         double version;const char* shape=physics_text(read("shape"));
         if(!parent||strcmp(parent,"resources")||!id||source.count(node)||
@@ -118,9 +146,11 @@ static bool physics_index(PhysicsScene* scene,const PhysicsSceneSource& source,v
         const char* forbidden[]={"geometry","position","rotation","quaternion","scale","matrix"};
         for(const char* key:forbidden)if(!read(key).isNull())return physics_scene_fail(scene,"physics: collision geometry cannot alias or transform another resource");
     }
-    for(size_t i=0;i<source.count(node);i++) {
+    // DOM-backed sources count linked children; do not recount the same list for each child.
+    size_t children=source.count(node);
+    for(size_t i=0;i<children;i++) {
         void* child=source.child(node,i);
-        if(child&&!physics_index(scene,source,child,tag,depth+1,nodes,scratch))return false;
+        if(child&&!physics_index(scene,index,source,child,tag,depth+1,nodes,scratch))return false;
     }
     return true;
 }
@@ -190,8 +220,8 @@ template<class Read> static bool physics_geometry(PhysicsScene* scene,Read read,
         return physics_scene_fail(scene,"physics: height samples require a heightfield collider");
     return (scene->geometry_offsets.append(offsets)&&scene->colliders.append(c))||physics_scene_fail(scene,"physics: collider allocation failed");
 }
-template<class Read> static bool physics_collider(PhysicsScene* scene,const PhysicsSceneSource& source,Pool* scratch,Read read,uint64_t body,void* node,uint64_t existing_id=0) {
-    PhysicsColliderDesc c={};c.id=existing_id?existing_id:physics_identifier(scene,physics_text(read("id")),node);c.body=body;
+template<class Read> static bool physics_collider(PhysicsScene* scene,PhysicsIdIndex* index,const PhysicsSceneSource& source,Pool* scratch,Read read,uint64_t body,void* node,uint64_t existing_id=0) {
+    PhysicsColliderDesc c={};c.id=existing_id?existing_id:physics_identifier(scene,index,physics_text(read("id")),node);c.body=body;
     const char* shape=physics_text(read("shape"));
     const char* shapes[]={"sphere","box","capsule","convex","mesh","heightfield"};unsigned kind=0;
     for(;kind<sizeof(shapes)/sizeof(shapes[0]);kind++)if(shape&&!strcmp(shape,shapes[kind]))break;
@@ -252,14 +282,14 @@ bool physics_scene_colliders_equal(const PhysicsScene& a,const PhysicsScene& b) 
         if(!physics_collider_equal(&a.colliders[i],&b.colliders[i]))return false;
     }return true;
 }
-template<class Read> static bool physics_joint(PhysicsScene* scene,Read read,uint64_t identity) {
+template<class Read> static bool physics_joint(PhysicsScene* scene,PhysicsIdIndex* index,Read read,uint64_t identity) {
     PhysicsJointDesc d={};d.id=identity;
     const char* type=physics_text(read("type"));const char* names[]={"distance","spherical","fixed","hinge","prismatic","cone-twist","spring"};
     unsigned kind=0;while(kind<sizeof(names)/sizeof(names[0])&&(!type||strcmp(type,names[kind])))kind++;
     if(kind==sizeof(names)/sizeof(names[0]))return physics_scene_fail(scene,"physics: unknown joint type");
     bool spring=kind==6,enabled;
     d.kind=spring?PHYSICS_JOINT_DISTANCE:(PhysicsJointKind)kind;
-    d.body_a=physics_reference(*scene,physics_text(read("body-a")));d.body_b=physics_reference(*scene,physics_text(read("body-b")));
+    d.body_a=physics_reference(*scene,index,physics_text(read("body-a")));d.body_b=physics_reference(*scene,index,physics_text(read("body-b")));
     if(!identity||!d.body_a||!d.body_b)return physics_scene_fail(scene,"physics: joint requires an ID and named body-a/body-b");
     const char* object_fields[]={"position","rotation","quaternion","scale","matrix"};
     for(const char* key:object_fields)if(!read(key).isNull())return physics_scene_fail(scene,"physics: joint uses body-local attachment frames, not object transforms");
@@ -283,8 +313,8 @@ template<class Read> static bool physics_joint(PhysicsScene* scene,Read read,uin
     return true;
 }
 
-template<class Read> static bool physics_body(PhysicsScene* scene,Read read,void* node,PhysicsPose pose,uint64_t existing_id,uint64_t* identity) {
-    PhysicsBodyDesc b={};b.id=existing_id?existing_id:physics_identifier(scene,physics_text(read("id")),node);b.pose=pose;
+template<class Read> static bool physics_body(PhysicsScene* scene,PhysicsIdIndex* index,Read read,void* node,PhysicsPose pose,uint64_t existing_id,uint64_t* identity) {
+    PhysicsBodyDesc b={};b.id=existing_id?existing_id:physics_identifier(scene,index,physics_text(read("id")),node);b.pose=pose;
     const char* type=physics_text(read("type"));
     if(!type||(!strcmp(type,"fixed")?false:!strcmp(type,"dynamic")?false:!strcmp(type,"kinematic-position")?false:strcmp(type,"kinematic-velocity")!=0))
         return physics_scene_fail(scene,"physics: invalid body type");
@@ -296,11 +326,10 @@ template<class Read> static bool physics_body(PhysicsScene* scene,Read read,void
     if(!scene->bodies.append(b)||!scene->bindings.append(binding))return physics_scene_fail(scene,"physics: body allocation failed");
     *identity=b.id;return true;
 }
-static bool physics_walk(PhysicsScene* scene,const PhysicsSceneSource& source,void* node,PhysicsPose parent,uint64_t parent_body,bool ancestors_rigid,unsigned depth,unsigned* configs,size_t* nodes,Pool* scratch) {
+static bool physics_walk(PhysicsScene* scene,PhysicsIdIndex* index,const PhysicsSceneSource& source,void* node,PhysicsPose parent,uint64_t parent_body,bool ancestors_rigid,unsigned depth,unsigned* configs,size_t* nodes,Pool* scratch) {
     if(depth>64||++*nodes>8192)return physics_scene_fail(scene,"physics: scene quota exceeded");
     const char* tag=source.tag(node);auto read=[&](const char* key){return physics_source_field(scene,source,node,key,scratch);};
-    uint64_t identity=0;const char* id=physics_text(read("id"));
-    if(id)for(const auto& entry:scene->ids)if(!strcmp(entry.id,id)){identity=entry.identity;break;}
+    const char* id=physics_text(read("id"));uint64_t identity=physics_reference(*scene,index,id);
     if(!strcmp(tag,"collision-geometry"))return true;
     if(!strcmp(tag,"physics")) {
         if(depth!=1||++*configs>1||source.count(node))return physics_scene_fail(scene,"physics: configuration must be one direct child of scene3d");
@@ -314,15 +343,15 @@ static bool physics_walk(PhysicsScene* scene,const PhysicsSceneSource& source,vo
     }
     if(!strcmp(tag,"joint")) {
         if(depth!=1||source.count(node))return physics_scene_fail(scene,"physics: joint must be a direct, empty scene3d child");
-        return physics_joint(scene,read,identity);
+        return physics_joint(scene,index,read,identity);
     }
     if(!strcmp(tag,"ragdoll")) {
         if(depth!=1||source.count(node))return physics_scene_fail(scene,"physics: ragdoll must be a direct, empty scene3d child");
-        return physics_ragdoll(scene,read,node,identity);
+        return physics_ragdoll(scene,index,read,node,identity);
     }
     if(!strcmp(tag,"collider")) {
         if(!parent_body)return physics_scene_fail(scene,"physics: collider must be a direct body child");
-        return physics_collider(scene,source,scratch,read,parent_body,node,identity);
+        return physics_collider(scene,index,source,scratch,read,parent_body,node,identity);
     }
     PhysicsPose local;bool rigid=physics_pose(read,&local,true);if(!rigid&&!physics_pose(read,&local,false)) {
         // visual matrix nodes are opaque to physics unless they contain a body.
@@ -334,7 +363,7 @@ static bool physics_walk(PhysicsScene* scene,const PhysicsSceneSource& source,vo
         if(strcmp(tag,"bone")||!identity||!ancestors_rigid||!rigid||!metadata.isNull())
             return physics_scene_fail(scene,"physics: bone bindings require an identified bone with rigid ancestors");
         if(scene->pose_bindings.size()>=1024)return physics_scene_fail(scene,"physics: bone binding quota exceeded");
-        PhysicsPoseBinding binding={};binding.node=node;binding.identity=identity;binding.body=physics_reference(*scene,physics_text(physical_body));
+        PhysicsPoseBinding binding={};binding.node=node;binding.identity=identity;binding.body=physics_reference(*scene,index,physics_text(physical_body));
         if(!binding.body||!physics_bool(read("physics-enabled"),true,&binding.enabled)||
             !physics_pose([&](const char* key){return !strcmp(key,"position")?read("physics-offset"):
                 !strcmp(key,"rotation")?read("physics-rotation"):!strcmp(key,"quaternion")?read("physics-quaternion"):ItemReader();},&binding.body_in_bone,true))
@@ -347,17 +376,18 @@ static bool physics_walk(PhysicsScene* scene,const PhysicsSceneSource& source,vo
         if(!metadata.isNull()) {
             if((strcmp(tag,"mesh")&&strcmp(tag,"group"))||!metadata.isMap())return physics_scene_fail(scene,"physics: metadata body requires a mesh or group");
             auto field=[&](const char* key){return physics_field(metadata,key);};
-            if(!physics_body(scene,field,node,world,physics_reference(*scene,physics_text(field("id"))),&body_id))return false;
+            if(!physics_body(scene,index,field,node,world,physics_reference(*scene,index,physics_text(field("id"))),&body_id))return false;
             ItemReader colliders=field("colliders");if(!colliders.isArray())return physics_scene_fail(scene,"physics: metadata requires colliders array");
             for(int64_t i=0;i<colliders.asArray().length();i++) {ItemReader c=colliders.asArray().get(i);
-                if(!c.isMap()||!physics_collider(scene,source,scratch,[&](const char* key){return physics_field(c,key);},body_id,node))return false;}
-        } else if(!physics_body(scene,read,node,world,identity,&body_id))return false;
+                if(!c.isMap()||!physics_collider(scene,index,source,scratch,[&](const char* key){return physics_field(c,key);},body_id,node))return false;}
+        } else if(!physics_body(scene,index,read,node,world,identity,&body_id))return false;
     }
-    for(size_t i=0;i<source.count(node);i++) {
+    size_t children=source.count(node);
+    for(size_t i=0;i<children;i++) {
         void* child=source.child(node,i);if(!child)continue;
         bool direct_collider=!strcmp(source.tag(child),"collider");
         if(direct_collider&&!body)return physics_scene_fail(scene,"physics: collider must be a direct body child");
-        if(!physics_walk(scene,source,child,world,body?body_id:parent_body,ancestors_rigid&&rigid,depth+1,configs,nodes,scratch))return false;
+        if(!physics_walk(scene,index,source,child,world,body?body_id:parent_body,ancestors_rigid&&rigid,depth+1,configs,nodes,scratch))return false;
     }
     return true;
 }
@@ -369,10 +399,12 @@ bool physics_scene_compile(PhysicsScene* scene,const PhysicsSceneSource& source,
     scene->desc={};scene->desc.gravity={0,-9.81,0};scene->desc.timestep=1.0/120;scene->desc.length_scale=1;scene->desc.iterations=12;
     scene->desc.contact_limit=16384;scene->desc.event_limit=65536;scene->playing=false;scene->max_substeps=8;
     Pool* scratch=pool_create();if(!scratch)return physics_scene_fail(scene,"physics: source allocation failed");
-    unsigned configs=0;size_t nodes=0;bool valid=physics_index(scene,source,root,nullptr,0,&nodes,scratch);
+    // IDs are referenced throughout both walks; index their stable identities without retaining pointers into growing arrays.
+    PhysicsIdIndex index={};if(!index.init(64)){pool_destroy(scratch);return physics_scene_fail(scene,"physics: ID allocation failed");}
+    unsigned configs=0;size_t nodes=0;bool valid=physics_index(scene,&index,source,root,nullptr,0,&nodes,scratch);
     nodes=0;
-    if(valid)valid=physics_walk(scene,source,root,{{0,0,0},{0,0,0,1}},0,true,0,&configs,&nodes,scratch);
-    pool_destroy(scratch);if(!valid||scene->diagnostic[0])return false;
+    if(valid)valid=physics_walk(scene,&index,source,root,{{0,0,0},{0,0,0,1}},0,true,0,&configs,&nodes,scratch);
+    index.destroy();pool_destroy(scratch);if(!valid||scene->diagnostic[0])return false;
     if((!scene->bodies.empty()||!scene->colliders.empty()||!scene->joints.empty())&&!configs)return physics_scene_fail(scene,"physics: scene requires a physics configuration");
     // bind views only after all point appends: ArrayList growth can move the backing buffer.
     for(size_t i=0;i<scene->colliders.size();i++) {
