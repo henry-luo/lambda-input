@@ -18,7 +18,7 @@ typedef struct StyleRecipeEntry {
     CssSpecificity specificity;
     CssOrigin origin;
     uint32_t declaration_count;
-    uint32_t scope_proximity;
+    CssCascadeScope scope;
 } StyleRecipeEntry;
 
 struct StyleEpoch;
@@ -407,11 +407,11 @@ static StyleRecipeBuilder* style_builder_find(StyleEpochManager* manager,
     return nullptr;
 }
 
-static void style_builder_add(StyleEpochManager* manager,
-                              DomElement* element) {
+static size_t style_builder_add_subtree(StyleEpochManager* manager,
+                                        DomElement* element) {
     StyleRecipeBuilder* builder = (StyleRecipeBuilder*)pool_calloc(
         manager->doc->document_pool, sizeof(StyleRecipeBuilder));
-    if (!builder) return;
+    if (!builder) return 0;
     builder->element = element;
     // replacement applies to this subtree; unrelated highlight cascades stay live.
     if (manager->cascade_mode == STYLE_EPOCH_CASCADE_REPLACE)
@@ -431,26 +431,25 @@ static void style_builder_add(StyleEpochManager* manager,
     } else if (style_tree_has_local_declarations(element->specified_style)) {
         builder->eligible = false;
     }
-    size_t bucket = style_builder_bucket(manager, element);
-    builder->bucket_next = manager->builder_buckets[bucket];
-    manager->builder_buckets[bucket] = builder;
     builder->all_next = manager->builders;
     manager->builders = builder;
 
+    size_t count = 1;
     for (DomNode* child = element->first_child; child; child = child->next_sibling) {
-        if (child->is_element()) style_builder_add(manager, child->as_element());
+        if (child->is_element()) count += style_builder_add_subtree(manager, child->as_element());
     }
+    return count;
 }
 
 static bool style_builder_append(StyleEpochManager* manager,
                                  StyleRecipeBuilder* builder,
-                                 CssRule* rule, CssSpecificity specificity, uint32_t scope_proximity) {
+                                 CssRule* rule, CssSpecificity specificity, CssCascadeScope scope) {
     if (!lam::pool_grow_array(manager->doc->document_pool, &builder->entries,
             &builder->capacity, builder->count + 1, 8)) return false;
     StyleRecipeEntry* entry = &builder->entries[builder->count++];
     entry->rule = rule;
     entry->specificity = specificity;
-    entry->scope_proximity = scope_proximity;
+    entry->scope = scope;
     entry->origin = rule->origin;
     entry->declaration_count = (uint32_t)rule->data.style_rule.declaration_count;
     return true;
@@ -608,7 +607,7 @@ static bool style_apply_canonical_recipe_entries(StyleEpochManager* manager,
             CssDeclaration* source = rule->data.style_rule.declarations[d];
             CssDeclaration* copy = style_epoch_clone_declaration(
                 manager, source, entries[i].specificity, entries[i].origin, pool);
-            if (copy) copy->scope_proximity = entries[i].scope_proximity;
+            if (copy) copy->scope = entries[i].scope;
             if (!copy || !style_tree_apply_declaration(tree, copy)) {
                 css_declaration_destroy_owned(copy, pool);
                 return false;
@@ -630,7 +629,7 @@ static bool style_apply_recipe_entries(StyleTree* tree,
             CssDeclaration* source = rule->data.style_rule.declarations[d];
             CssDeclaration* copy = css_declaration_clone_owned(
                 source, entries[i].specificity, entries[i].origin, pool);
-            if (copy) copy->scope_proximity = entries[i].scope_proximity;
+            if (copy) copy->scope = entries[i].scope;
             if (!copy || !style_tree_apply_declaration(tree, copy)) return false;
         }
     }
@@ -667,7 +666,7 @@ static bool style_builder_materialize_owned(StyleEpochManager* manager,
 }
 
 bool style_epoch_record_rule(DomElement* element, CssRule* rule,
-                             CssSpecificity specificity, uint32_t scope_proximity) {
+                             CssSpecificity specificity, CssCascadeScope scope) {
     if (!element || !element->doc) return false;
     StyleEpochManager* manager = style_manager(element->doc);
     if (!manager || !manager->collecting) return false;
@@ -677,7 +676,7 @@ bool style_epoch_record_rule(DomElement* element, CssRule* rule,
         style_builder_materialize_owned(manager, builder);
         return false;
     }
-    if (!style_builder_append(manager, builder, rule, specificity, scope_proximity)) {
+    if (!style_builder_append(manager, builder, rule, specificity, scope)) {
         style_builder_materialize_owned(manager, builder);
         return false;
     }
@@ -695,7 +694,8 @@ static uint64_t style_recipe_hash(StyleEpochManager* manager,
         hash = style_hash_mix(hash, css_specificity_to_value(entry->specificity));
         hash = style_hash_mix(hash, (uint64_t)entry->origin);
         hash = style_hash_mix(hash, entry->declaration_count);
-        hash = style_hash_mix(hash, entry->scope_proximity);
+        hash = style_hash_mix(hash, entry->scope.proximity);
+        hash = style_hash_mix(hash, entry->scope.shadow_host);
     }
     return manager->force_hash_collision ? 0 : hash;
 }
@@ -711,7 +711,8 @@ static bool style_recipe_equal(StyleCanonicalEntry* canonical,
         StyleRecipeEntry* left = &canonical->recipe[i];
         StyleRecipeEntry* right = &builder->entries[i];
         if (left->rule != right->rule || left->origin != right->origin ||
-            left->scope_proximity != right->scope_proximity ||
+            left->scope.proximity != right->scope.proximity ||
+            left->scope.shadow_host != right->scope.shadow_host ||
             left->declaration_count != right->declaration_count ||
             left->specificity.inline_style != right->specificity.inline_style ||
             left->specificity.ids != right->specificity.ids ||
@@ -1006,17 +1007,25 @@ static bool style_epoch_cascade_begin_mode(DomDocument* doc, DomElement* root,
     if (manager->pending_global_change &&
         !style_epoch_start_new(manager, mode_key)) return false;
 
+    manager->cascade_mode = mode;
+    // Size the scratch index to this cascade. The document's allocation
+    // counter includes every element previously replaced in the window.
+    size_t desired = style_builder_add_subtree(manager, root) * 2u;
     size_t bucket_count = 64;
-    size_t desired = doc->services.element_count > 0
-        ? (size_t)doc->services.element_count * 2u : 64u;
     while (bucket_count < desired) bucket_count *= 2u;
     manager->builder_buckets = (StyleRecipeBuilder**)pool_calloc(
         doc->document_pool, bucket_count * sizeof(StyleRecipeBuilder*));
-    if (!manager->builder_buckets) return false;
+    if (!manager->builder_buckets) {
+        style_builder_release_all(manager);
+        return false;
+    }
     manager->builder_bucket_count = bucket_count;
-    manager->cascade_mode = mode;
+    for (StyleRecipeBuilder* builder = manager->builders; builder; builder = builder->all_next) {
+        size_t bucket = style_builder_bucket(manager, builder->element);
+        builder->bucket_next = manager->builder_buckets[bucket];
+        manager->builder_buckets[bucket] = builder;
+    }
     manager->collecting = true;
-    style_builder_add(manager, root);
     return true;
 }
 

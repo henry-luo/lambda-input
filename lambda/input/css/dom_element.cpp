@@ -2103,6 +2103,33 @@ void dom_document_release_runtime_resources(DomDocument* document, Context* runt
     }
 }
 
+static DomDocument* dom_document_storage_parent(DomDocument* frame) {
+    return frame->embedding_document ? frame->embedding_document.get() : frame->retired_frame_owner.get();
+}
+
+static void dom_document_add_foreign_wrappers(DomDocument* frame, size_t count) {
+    for (; frame; frame = dom_document_storage_parent(frame)) {
+        frame->embedded_foreign_wrappers += count;
+    }
+}
+
+static void dom_document_subtract_foreign_wrappers(DomDocument* frame, size_t count) {
+    for (; frame; frame = dom_document_storage_parent(frame)) {
+        frame->embedded_foreign_wrappers -= count;
+        if (!frame->embedded_foreign_wrappers && frame->retired_frame_owner) {
+            frame->retired_frame_owner->retired_frame_cleanup_pending = true;
+        }
+    }
+}
+
+void dom_document_retain_foreign_wrapper(DomDocument* document) {
+    dom_document_add_foreign_wrappers(document, 1);
+}
+
+void dom_document_release_foreign_wrapper(DomDocument* document) {
+    dom_document_subtract_foreign_wrappers(document, 1);
+}
+
 bool dom_document_set_embedding(DomDocument* embedded, DomDocument* parent,
                                 DomElement* iframe) {
     if (!embedded || !parent || !iframe || iframe->doc != parent) return false;
@@ -2114,6 +2141,7 @@ bool dom_document_set_embedding(DomDocument* embedded, DomDocument* parent,
     dom_document_clear_embedding(embedded);
     embedded->embedding_document = lam::up(parent);
     embedded->embedding_element_ref = ref;
+    dom_document_add_foreign_wrappers(parent, embedded->embedded_foreign_wrappers);
     parent->embedded_evaluator_pending = true;
     return true;
 }
@@ -2126,8 +2154,27 @@ void dom_document_clear_embedding(DomDocument* embedded) {
                        embedded->embedding_element_ref,
                        DOM_NODE_PIN_EXTERNAL);
     }
+    if (embedded->embedded_foreign_wrappers) {
+        dom_document_subtract_foreign_wrappers(dom_document_storage_parent(embedded),
+            embedded->embedded_foreign_wrappers);
+    }
     embedded->embedding_document = nullptr;
     embedded->embedding_element_ref = {nullptr, 0};
+    embedded->retired_frame_owner = nullptr;
+}
+
+void dom_document_retire_embedding(DomDocument* embedded, DomDocument* owner) {
+    // The parent's resource keeps the ancestry alive after its iframe pin leaves.
+    dom_document_clear_embedding(embedded);
+    embedded->retired_frame_owner = lam::up(owner);
+    dom_document_add_foreign_wrappers(owner, embedded->embedded_foreign_wrappers);
+}
+
+void dom_document_preserve_embedded_storage(DomDocument* document) {
+    // An outer owner of a nested frame can also outlive its embedding ancestors.
+    for (auto* frame = document; frame; frame = dom_document_storage_parent(frame)) {
+        frame->embedded_storage_exposed = true;
+    }
 }
 
 DomElement* dom_document_embedding_element(DomDocument* embedded) {
@@ -2492,13 +2539,36 @@ extern "C" DomElement* dom_document_fragment_create(DomDocument* doc) {
     return DomElement::create(doc, "#document-fragment", nullptr);
 }
 
+static DomElement* dom_create_backed_fragment(DomDocument* doc) {
+    MarkBuilder builder(doc->input);
+    Element* backing = builder.element("#document-fragment").final().element;
+    return backing ? dom_element_create(doc, "#document-fragment", backing) : nullptr;
+}
+
+DomElement* dom_attach_template_contents(DomElement* host) {
+    if (!dom_element_is_html_tag(host, MARKUP_NAME_TEMPLATE) || !host->doc ||
+            !host->doc->input || host->template_contents()) return nullptr;
+    DomStyleRareExt* host_state = host->ensure_rare_ext();
+    if (!host_state) return nullptr;
+    DomElement* fragment = dom_create_backed_fragment(host->doc);
+    if (!fragment) return nullptr;
+    DomStyleRareExt* fragment_state = fragment->ensure_rare_ext();
+    if (!fragment_state) {
+        dom_node_schedule_detached(host->doc, fragment);
+        return nullptr;
+    }
+    // The native template owns its inert fragment across wrapper collection.
+    fragment_state->template_content_host = lam::up(host);
+    host_state->template_contents = lam::own(fragment);
+    dom_node_cancel_detached(host->doc, fragment);
+    return fragment;
+}
+
 DomElement* dom_attach_shadow_root(DomElement* host, DomShadowInit options) {
     if (!host || !host->doc || !host->doc->input || host->shadow_root_element()) return nullptr;
     ShadowStyle* host_state = host->ensure_shadow_style();
     if (!host_state) return nullptr;
-    MarkBuilder builder(host->doc->input);
-    Element* backing = builder.element("#document-fragment").final().element;
-    DomElement* root = backing ? dom_element_create(host->doc, "#document-fragment", backing) : nullptr;
+    DomElement* root = dom_create_backed_fragment(host->doc);
     if (!root) return nullptr;
     ShadowStyle* state = root->ensure_shadow_style();
     if (!state) {
@@ -4438,12 +4508,12 @@ bool dom_element_apply_declaration(DomElement* element, CssDeclaration* declarat
 }
 
 int dom_element_apply_rule(DomElement* element, CssRule* rule, CssSpecificity specificity,
-                            uint32_t scope_proximity) {
+                            CssCascadeScope scope) {
     if (!element || !rule) {
         return 0;
     }
 
-    if (style_epoch_record_rule(element, rule, specificity, scope_proximity)) {
+    if (style_epoch_record_rule(element, rule, specificity, scope)) {
         return (int)rule->data.style_rule.declaration_count;
     }
 
@@ -4458,7 +4528,7 @@ int dom_element_apply_rule(DomElement* element, CssRule* rule, CssSpecificity sp
             if (decl) {
                 CssDeclaration* element_decl = css_declaration_clone_for_cascade(
                     decl, specificity, rule->origin, element->storage_pool());
-                if (element_decl) element_decl->scope_proximity = scope_proximity;
+                if (element_decl) element_decl->scope = scope;
                 if (element_decl && dom_element_apply_declaration(element, element_decl)) {
                     applied_count++;
                 } else if (element_decl) {
@@ -4532,7 +4602,7 @@ bool dom_element_clear_pseudo_styles(DomElement* element) {
 // ============================================================================
 
 static int dom_element_apply_selection_rule(DomElement* element, CssRule* rule,
-                                            CssSpecificity specificity, uint32_t scope_proximity) {
+                                            CssSpecificity specificity, CssCascadeScope scope) {
     if (!element || !rule || rule->type != CSS_RULE_STYLE) return 0;
     int applied_count = 0;
     for (size_t i = 0; i < rule->data.style_rule.declaration_count; i++) {
@@ -4557,20 +4627,20 @@ static int dom_element_apply_selection_rule(DomElement* element, CssRule* rule,
         candidate.specificity = specificity;
         candidate.specificity.important = declaration->important;
         candidate.origin = rule->origin;
-        candidate.scope_proximity = scope_proximity;
+        candidate.scope = scope;
         CssDeclaration previous = {};
         if (target->source) {
             previous = *target->source;
             previous.specificity = target->specificity;
             previous.origin = target->origin;
-            previous.scope_proximity = target->scope_proximity;
+            previous.scope = target->scope;
         }
         if (!target->source ||
             css_declaration_cascade_compare(&candidate, &previous) >= 0) {
             target->source = lam::up(declaration);
             target->specificity = candidate.specificity;
             target->origin = candidate.origin;
-            target->scope_proximity = scope_proximity;
+            target->scope = scope;
             applied_count++;
         }
     }
@@ -4677,7 +4747,7 @@ static unsigned find_shared_pseudo_reset(DomDocument* owner, const CssDeclaratio
 }
 
 static bool share_pseudo_reset(DomElement* element, CssRule* rule, CssSpecificity specificity,
-                               PseudoStyleKind kind, uint32_t proximity, const CssSelector* selector) {
+                               PseudoStyleKind kind, CssCascadeScope scope, const CssSelector* selector) {
     if (!is_universal_pseudo_reset(selector, kind)) return false;
     PseudoStyle* group = element->pseudo_style_group();
     StyleTree* local = group ? group->styles[kind].get() : nullptr;
@@ -4688,7 +4758,7 @@ static bool share_pseudo_reset(DomElement* element, CssRule* rule, CssSpecificit
     reset.specificity = specificity;
     reset.specificity.important = declaration->important;
     reset.origin = rule->origin;
-    reset.scope_proximity = proximity;
+    reset.scope = scope;
     reset.source_order = 1; // compare the rank of a standalone declaration in the shared tree.
     unsigned previous = element->shared_pseudo_reset_slot(kind);
     if (previous) {
@@ -4714,7 +4784,7 @@ static bool share_pseudo_reset(DomElement* element, CssRule* rule, CssSpecificit
 
 int dom_element_apply_pseudo_element_rule(DomElement* element, CssRule* rule,
                                           CssSpecificity specificity, int pseudo_element,
-                                          uint32_t scope_proximity, const CssSelector* selector) {
+                                          CssCascadeScope scope, const CssSelector* selector) {
     log_debug("[CSS-PSEUDO] Applying pseudo-element rule to <%s>, pseudo_type=%d",
               element ? element->tag_name() : "NULL", pseudo_element);
 
@@ -4723,7 +4793,7 @@ int dom_element_apply_pseudo_element_rule(DomElement* element, CssRule* rule,
         return 0;
     }
     if (pseudo_element == PSEUDO_ELEMENT_SELECTION) {
-        return dom_element_apply_selection_rule(element, rule, specificity, scope_proximity);
+        return dom_element_apply_selection_rule(element, rule, specificity, scope);
     }
 
     // Get the appropriate style tree for the pseudo-element
@@ -4733,7 +4803,7 @@ int dom_element_apply_pseudo_element_rule(DomElement* element, CssRule* rule,
         log_debug("[CSS] Unknown pseudo-element type: %d", pseudo_element);
         return 0;
     }
-    if (share_pseudo_reset(element, rule, specificity, kind, scope_proximity, selector)) {
+    if (share_pseudo_reset(element, rule, specificity, kind, scope, selector)) {
         element->advance_style_version();
         element->set_needs_style_recompute(true);
         return (int)rule->data.style_rule.declaration_count;
@@ -4760,7 +4830,7 @@ int dom_element_apply_pseudo_element_rule(DomElement* element, CssRule* rule,
                 CssDeclaration* element_decl = css_declaration_clone_for_cascade(
                     decl, specificity, rule->origin, element->storage_pool());
                 if (!element_decl) continue;
-                element_decl->scope_proximity = scope_proximity;
+                element_decl->scope = scope;
 
                 // Apply to pseudo-element style tree
                 if (style_tree_apply_declaration(*target_style, element_decl)) {
@@ -6333,18 +6403,22 @@ static bool dom_build_declarative_shadow(DomElement* host, Element* marker,
 }
 
 static DomElement* build_dom_tree_with_parent(Element* elem, DomDocument* doc,
-                                               DomElement* parent, bool link_parent) {
+                                               DomElement* parent, bool link_parent,
+                                               bool retain_source = true) {
     if (!elem || !doc) return nullptr;
     Element* source = elem;
     bool copied_for_view = false;
-    if (doc->input &&
-            !(doc->page_kind == DOM_PAGE_KIND_HTML && dom_element_has_embedded_storage(doc, elem))) {
+    if (doc->input && (!retain_source ||
+            !(doc->page_kind == DOM_PAGE_KIND_HTML && dom_element_has_embedded_storage(doc, elem)))) {
         // copy each occurrence's content while retaining its source mapping (D5.5.2/D5.5.3).
         MarkBuilder builder(doc->input);
         Item copied = builder.deep_copy_for_dom({.element = elem}, doc);
         if (get_type_id(copied) != LMD_TYPE_ELEMENT) return nullptr;
         elem = copied.element;
         copied_for_view = true;
+        // Imperative parser fragments have no template identity. The copied
+        // occurrence alone survives the parser's scratch Input (D5.5.3).
+        if (!retain_source) source = elem;
     }
     return build_dom_tree_from_element_impl(elem, source, doc, parent, copied_for_view, link_parent);
 }
@@ -6354,8 +6428,8 @@ DomElement* build_dom_tree_from_element(Element* elem, DomDocument* doc, DomElem
 }
 
 DomElement* build_dom_tree_from_element_detached(Element* elem, DomDocument* doc,
-                                                 DomElement* namespace_parent) {
-    return build_dom_tree_with_parent(elem, doc, namespace_parent, false);
+                                                 DomElement* namespace_parent, bool retain_source) {
+    return build_dom_tree_with_parent(elem, doc, namespace_parent, false, retain_source);
 }
 
 static DomElement* build_dom_tree_from_element_impl(Element* elem, Element* source,
