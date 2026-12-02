@@ -40,7 +40,9 @@ struct SceneAsset {
     // a packed float stream (a float ArrayNum), observably an ordinary array
     Item floats(const double* data, size_t count) {
         int64_t length = (int64_t)count;
-        return ctx.builder.createNumericArray(ELEM_FLOAT64, 1, &length, data);
+        Item stream = ctx.builder.createNumericArray(ELEM_FLOAT64, 1, &length, data);
+        if (get_type_id(stream) != LMD_TYPE_ARRAY_NUM) fail("geometry stream allocation failed");
+        return stream;
     }
     Item id(const char* kind, unsigned index) {
         char value[80]; snprintf(value, sizeof(value), "asset-%s-%u", kind, index); return text(value);
@@ -49,6 +51,7 @@ struct SceneAsset {
     const char* absolute(const char* source, Url* base = nullptr);
     Input* dependency(const char* source, const char* type, Url* base = nullptr);
     Item texture(const char* source, Url* base = nullptr, Item* node = nullptr);
+    Item texture_resource(Item source, Item* node);
     Item material(const char* color = "#ffffff", const char* kind = "lambert");
     void finish() {
         ctx.input()->root = ctx.hasErrors() ? ItemError : root;

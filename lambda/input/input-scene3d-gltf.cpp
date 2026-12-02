@@ -20,7 +20,7 @@ struct Gltf {
     SceneAsset& a;
     ItemReader source;
     lam::ArrayList<GltfBuffer> buffers;
-    lam::ArrayList<Item> materials, drawable_materials, nodes;
+    lam::ArrayList<Item> materials, drawable_materials, nodes, embedded_images;
     lam::ArrayList<unsigned> uv_masks, base_uv_masks; // unlit drawables consume only base color UVs
     lam::ArrayList<int> parents;
     lam::ArrayList<unsigned char> visited;
@@ -182,6 +182,39 @@ struct Gltf {
         }
         auto name=asset_field(in,"name");if(name.isString()) a.attr(out,"name",a.text(name.cstring()));return true;
     }
+    Item embedded_image(int index, ItemReader image) {
+        while (embedded_images.size() <= (size_t)index)
+            if (!embedded_images.append(ItemNull)) {
+                fail("image table allocation failed");
+                return ItemNull;
+            }
+        Item& source = embedded_images[index];
+        if (get_type_id(source) == LMD_TYPE_STRING) return source;
+        int vi = integer(image, "bufferView");
+        int length = integer(object("bufferViews", vi), "byteLength");
+        const char* mime = asset_field(image, "mimeType").cstring();
+        const uint8_t* bytes;
+        if ((!asset_is(mime, "image/png") && !asset_is(mime, "image/jpeg")) ||
+                length <= 0 || !view(vi, 0, 1, length, length, &bytes)) {
+            fail("invalid embedded image");
+            return ItemNull;
+        }
+        // the checked buffer view already supplies the bytes; share one URI across
+        // material references without reloading it as a separate binary Input.
+        size_t encoded_length = base64_encoded_len(length, BASE64_STD);
+        size_t prefix_length = strlen("data:") + strlen(mime) + strlen(";base64,");
+        StrBuf* data = encoded_length ? strbuf_new_cap(prefix_length + encoded_length + 1) : nullptr;
+        if (data) {
+            strbuf_append_str(data, "data:");
+            strbuf_append_str(data, mime);
+            strbuf_append_str(data, ";base64,");
+            base64_encode(bytes, length, data->str + prefix_length, BASE64_STD);
+            source = a.ctx.builder.createStringItem(data->str, prefix_length + encoded_length);
+            strbuf_free(data);
+        }
+        if (get_type_id(source) != LMD_TYPE_STRING) fail("image encoding allocation failed");
+        return source;
+    }
     // each map keeps its own coordinates; geometry remains reusable across materials.
     bool texture_ref(ItemReader tex,Item material,const char* key,unsigned& uv_mask) {
         auto extensions=asset_field(tex,"extensions"),transform=asset_field(extensions,"KHR_texture_transform");
@@ -201,15 +234,10 @@ struct Gltf {
             (min_filter!=9728&&min_filter!=9729&&(min_filter<9984||min_filter>9987))||
             (mag_filter!=9728&&mag_filter!=9729)) return fail("invalid texture sampler");
         auto im=object("images",image);const char* uri=asset_field(im,"uri").cstring();
-        if(!uri) {
-            int vi=integer(im,"bufferView");auto v=object("bufferViews",vi);int length=integer(v,"byteLength");const uint8_t* bytes;
-            const char* mime=asset_field(im,"mimeType").cstring();
-            if(!mime||(!asset_is(mime,"image/png")&&!asset_is(mime,"image/jpeg"))||length<=0||!view(vi,0,1,length,length,&bytes)) return fail("invalid embedded image");
-            char* encoded=base64_encode_alloc(bytes,length,BASE64_STD);if(!encoded) return fail("image encoding allocation failed");
-            StrBuf* data=strbuf_new();strbuf_append_str(data,"data:");strbuf_append_str(data,mime);strbuf_append_str(data,";base64,");strbuf_append_str(data,encoded);
-            uri=a.ctx.builder.createString(data->str)->chars;strbuf_free(data);mem_free(encoded);
-        }
-        Item texture_node=ItemNull;Item texture_id=a.texture(uri,nullptr,&texture_node);if(get_type_id(texture_node)==LMD_TYPE_NULL) return false;
+        Item texture_node = ItemNull;
+        Item texture_id = uri ? a.texture(uri, nullptr, &texture_node)
+                              : a.texture_resource(embedded_image(image, im), &texture_node);
+        if (get_type_id(texture_id) == LMD_TYPE_NULL) return false;
         a.attr(material,key,texture_id);uv_mask|=1u<<set;
         a.attr(texture_node,"uv-set",a.number(set));
         if(own.present) {mesh_uv_flip_origin(own.m);a.attr(texture_node,"uv-transform",a.array(own.m,6));}
@@ -501,7 +529,7 @@ struct Gltf {
             if(vertices>262144||expanded>262144) return fail("expanded drawable vertex quota exceeded");
             if(si>=0||asset_count(asset_field(primitive,"targets"))) return fail("point/line deformation is not supported");
             a.attr(geometry,"drawable-uvs",a.symbol("source"));asset_geometry_columns(a,geometry,columns);
-            a.attr(geometry,"indices",a.array(indices.data(),count));
+            a.attr(geometry,"indices",a.floats(indices.data(),count));
             a.attr(out,"material",ElementReader(drawable_material(mi)).get_attr("id").item());
             a.append(out,geometry);a.append(parent,out);return true;
         }
@@ -534,7 +562,7 @@ struct Gltf {
             Item group=a.element("group");a.attr(group,"id",a.text(id));
             asset_static_chunks(a,group,material,columns,triangles,vertices,flat);a.append(parent,group);return true;
         }
-        asset_geometry_columns(a,geometry,columns);a.attr(geometry,"indices",a.array(triangles.data(),triangles.size()));
+        asset_geometry_columns(a,geometry,columns);a.attr(geometry,"indices",a.floats(triangles.data(),triangles.size()));
         if(target_count) {
             lam::ArrayList<double> morph,normals;
             for(size_t t=0;t<target_count;t++) for(unsigned k=0;k<2;k++) {
@@ -543,7 +571,7 @@ struct Gltf {
                 else for(size_t i=0;i<vertices*3;i++) data.append(0);
                 auto& destination=k?normals:morph;for(double value:data) destination.append(value);
             }
-            a.attr(geometry,"morph-positions",a.array(morph.data(),morph.size()));a.attr(geometry,"morph-normals",a.array(normals.data(),normals.size()));
+            a.attr(geometry,"morph-positions",a.floats(morph.data(),morph.size()));a.attr(geometry,"morph-normals",a.floats(normals.data(),normals.size()));
             auto weights=asset_field(node,"weights");if(weights.isNull()) weights=asset_field(mesh,"weights");
             if(!weights.isNull()&&asset_count(weights)!=target_count) return fail("morph weight count mismatch");
             double values[2]={};for(size_t t=0;t<target_count;t++) values[t]=asset_component(weights,t,0);

@@ -36,8 +36,12 @@ Item SceneAsset::texture(const char* source, Url* base, Item* node) {
     const char* resolved = absolute(source,base); if (!resolved) return ItemNull;
     // the preview renderer decodes the image on demand and reports invalid resources there.
     if(presentation == SceneAssetPresentation::Full && !dependency(resolved,"binary")) return ItemNull;
+    return texture_resource(text(resolved), node);
+}
+Item SceneAsset::texture_resource(Item source, Item* node) {
+    if (get_type_id(source) != LMD_TYPE_STRING) return ItemNull;
     Item value = element("texture"), key = id("texture",serial++);
-    attr(value,"id",key); attr(value,"src",text(resolved)); append(resources,value); if(node) *node=value; return key;
+    attr(value,"id",key); attr(value,"src",source); append(resources,value); if(node) *node=value; return key;
 }
 Item SceneAsset::material(const char* color, const char* kind) {
     Item value = element("material"); attr(value,"id",id("material",serial++));
@@ -75,13 +79,19 @@ void asset_geometry_columns(SceneAsset& a,Item geometry,AssetColumn* columns,con
     }
     for(unsigned k=0;k<ASSET_COLUMN_COUNT;k++) if(columns[k].name) {
         auto& column=columns[k];
-        if(!vertices) a.attr(geometry,column.name,a.array(column.values.data(),column.values.size()));
-        else {
-            auto array=a.ctx.builder.array();
-            for(unsigned vertex:*vertices) for(unsigned axis=0;axis<column.width;axis++)
-                array.append(a.number(column.values[(size_t)vertex*column.width+axis]));
-            a.attr(geometry,column.name,array.final());
+        // packed lanes avoid boxing each component and retaining old array buffers in the arena.
+        Item stream = vertices ? a.floats(nullptr, vertices->size() * column.width)
+                               : a.floats(column.values.data(), column.values.size());
+        if (get_type_id(stream) != LMD_TYPE_ARRAY_NUM) return;
+        if (vertices) {
+            auto* destination = (double*)stream.array_num->data;
+            for (unsigned vertex : *vertices) {
+                memcpy(destination, column.values.data() + (size_t)vertex * column.width,
+                       column.width * sizeof(double));
+                destination += column.width;
+            }
         }
+        a.attr(geometry, column.name, stream);
     }
 }
 bool asset_face_normal(const lam::ArrayList<double>& points,unsigned p,unsigned q,unsigned r,double* normal) {
@@ -99,14 +109,20 @@ void asset_static_chunks(SceneAsset& a,Item parent,Item material,AssetColumn* co
         a.attr(mesh,"id",a.id("mesh",a.serial++));a.attr(mesh,"material",material);
         a.attr(geometry,"type",a.symbol("buffer"));asset_geometry_columns(a,geometry,columns,&vertices);
         if(flat) {
-            auto normals=a.ctx.builder.array();
+            Item normals = a.floats(nullptr, vertices.size() * 3);
+            if (get_type_id(normals) != LMD_TYPE_ARRAY_NUM) return;
+            auto* destination = (double*)normals.array_num->data;
             for(size_t i=0;i<vertices.size();i+=3) {
-                double normal[3];asset_face_normal(columns[0].values,vertices[i],vertices[i+1],vertices[i+2],normal);
-                for(unsigned corner=0;corner<3;corner++) for(double component:normal) normals.append(a.number(component));
+                double normal[3] = {};
+                asset_face_normal(columns[0].values, vertices[i], vertices[i+1], vertices[i+2], normal);
+                for (unsigned corner = 0; corner < 3; corner++) {
+                    memcpy(destination, normal, sizeof(normal));
+                    destination += 3;
+                }
             }
-            a.attr(geometry,"normals",normals.final());
+            a.attr(geometry,"normals",normals);
         }
-        a.attr(geometry,"indices",a.array(indices.data(),indices.size()));a.append(mesh,geometry);a.append(parent,mesh);
+        a.attr(geometry,"indices",a.floats(indices.data(),indices.size()));a.append(mesh,geometry);a.append(parent,mesh);
         for(unsigned vertex:vertices) remap[vertex]=-1;
         vertices.clear();indices.clear();
     };
