@@ -27,7 +27,7 @@ void input_scene3d_asset(Input* input, const char* source, size_t length, const 
 bool input_scene3d_glb_preview(Input* input, const char* path, bool animate);
 // FBX 7.x, binary or ASCII, as one raw <fbx> record tree (Lambda_Pkg_Motion.md §4)
 void input_fbx(Input* input, const char* source, size_t length);
-// the common <character> schema of lambda.scene3d.motion (Lambda_Pkg_Motion.md §7)
+// the common <character> schema of lambda.scene.motion (Lambda_Pkg_Motion.md §7)
 void input_character(Input* input, const char* source, size_t length, const char* flavor);
 void parse_csv(Input* input, const char* csv_string);
 void parse_csv_strict(Input* input, const char* csv_string);

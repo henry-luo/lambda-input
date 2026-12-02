@@ -493,7 +493,7 @@ struct GltfExport {
         if (depth > 64) { fail("scene hierarchy exceeds depth 64"); return -1; }
         ItemReader visible = e.get_attr("visible");
         if (visible.isBool() && !visible.asBool()) return -1;
-        bool branch = e.hasTag("scene3d") || e.hasTag("group") || e.hasTag("rigid-body");
+        bool branch = e.hasTag("scene") || e.hasTag("group") || e.hasTag("rigid-body");
         if (e.hasTag("skeleton") || e.hasTag("bone")) { fail("skeletons are not exported"); return -1; }
         if (e.hasTag("animation-clip") || e.hasTag("motion-controller")) { fail("animation clips are not exported"); return -1; }
         // glTF has no ambient light; resources, physics and colliders carry no node.
@@ -556,11 +556,11 @@ struct GltfExport {
 
     bool document(Item root_item, bool binary, StrBuf* result) {
         ItemReader root(root_item.to_const());
-        if (!root.isElement()) return fail("glTF export expects a scene3d element tree");
+        if (!root.isElement()) return fail("glTF export expects a scene element tree");
         ElementReader scene = root.asElement(); collect(scene);
         lam::ArrayList<int> roots;
-        // a <scene3d> viewport contributes its children; any other element is the single root.
-        if (scene.hasTag("scene3d")) {
+        // a <scene> viewport contributes its children; any other element is the single root.
+        if (scene.hasTag("scene")) {
             for (int64_t i = 0; i < scene.childCount(); i++) {
                 ItemReader child = scene.childAt(i); if (!child.isElement()) continue;
                 int n = node(child.asElement()); if (n >= 0) roots.append(n);

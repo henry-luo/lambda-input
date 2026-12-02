@@ -607,7 +607,7 @@ const WellKnownNameRecord g_well_known_markup_names[] = {
     { { 0xA2CBA947u, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x0000025Bu }, 19u, 0x05u, "color-interpolation" },
     { { 0xDF469451u, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x0000025Cu }, 27u, 0x05u, "color-interpolation-filters" },
     { { 0x7A126908u, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x0000025Du }, 11u, 0x05u, "text-anchor" },
-    { { 0xD1FAFF4Cu, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x0000025Eu }, 7u, 0x05u, "scene3d" },
+    { { 0x2063CB13u, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x0000025Eu }, 5u, 0x05u, "scene" },
     { { 0xE6F5F12Cu, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x0000025Fu }, 6u, 0x05u, "geomap" },
     { { 0x750F8754u, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x00000260u }, 18u, 0x05u, "-webkit-box-orient" },
     { { 0xDEA00619u, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x00000261u }, 21u, 0x05u, "hyphenate-limit-chars" },

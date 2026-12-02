@@ -392,7 +392,7 @@ static bool physics_walk(PhysicsScene* scene,PhysicsIdIndex* index,const Physics
     return true;
 }
 bool physics_scene_compile(PhysicsScene* scene,const PhysicsSceneSource& source,void* root) {
-    if(!scene||!root||strcmp(source.tag(root),"scene3d"))return scene&&physics_scene_fail(scene,"physics: expected scene3d root");
+    if(!scene||!root||strcmp(source.tag(root),"scene"))return scene&&physics_scene_fail(scene,"physics: expected scene root");
     scene->bodies.clear();scene->colliders.clear();scene->joints.clear();scene->joint_inferred_lengths.clear();scene->bindings.clear();scene->ids.clear();scene->diagnostic[0]=0;
     scene->pose_bindings.clear();scene->ragdolls.clear();
     scene->vertices.clear();scene->indices.clear();scene->heights.clear();scene->geometry_offsets.clear();
