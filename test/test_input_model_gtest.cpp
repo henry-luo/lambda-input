@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 #include "lambda/input/input.hpp"
+#include "lambda/input/input-parse-options.h"
+#include "lambda/io/security_io.h"
 #include "lambda/io/mark_builder.hpp"
 #include "lambda/core/mark_reader.hpp"
 #include "lib/log.h"
@@ -323,10 +325,48 @@ static void model_elements(ElementReader root,const char* tag,lam::ArrayList<Ele
     for(int64_t i=0;i<root.childCount();i++) if(root.childAt(i).isElement()) model_elements(root.childAt(i).asElement(),tag,out);
 }
 
+static Item model_numbers(MarkBuilder& builder,const double* values,size_t count) {
+    auto result=builder.array();
+    for(size_t i=0;i<count;i++) result.append(builder.createFloat(values[i]));
+    return result.final();
+}
+
 static Input* load_scene_asset(const char* path,const char* format="scene3d-asset") {
     Input* owner=InputManager::create_input(nullptr);MarkBuilder b(owner);
     Url* cwd=get_current_dir();Input* result=input_from_url(b.createString(path),b.createString(format),nullptr,cwd);
     url_destroy(cwd);return result;
+}
+
+TEST_F(ModelInputTest, SceneAssetDependenciesHonorInputSecurityClient) {
+    const char* source = "mtllib finish.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    Input* owner = InputManager::create_input(nullptr); MarkBuilder builder(owner);
+    int attempts = 0;
+    SecurityIOClient denied = {}; denied.version = 1; denied.context = &attempts;
+    denied.read = [](void* context, const char*, bool, uint64_t, MemCategory, char**, size_t*) {
+        ++*(int*)context; SecurityIOResult result = {}; result.decision = SECURITY_DENIED; return result;
+    };
+    InputParseOptions options = {}; options.io = &denied;
+    Url* cwd = get_current_dir();
+    Url* url = url_parse_with_base("test/scene3d/assets/pbr/virtual.obj", cwd);
+    Input* guarded = input_from_source_n_with_name_parent(source, strlen(source), url,
+        builder.createString("scene3d-asset"), nullptr, nullptr, &options);
+    url_destroy(cwd);
+    ASSERT_NE(guarded, nullptr);
+    EXPECT_TRUE(guarded->parse_failed);
+    EXPECT_EQ(attempts, 1);
+}
+
+TEST_F(ModelInputTest, SceneAssetRemoteDependencyRequiresNetworkAuthority) {
+    const char* source = R"({"asset":{"version":"2.0"},"buffers":[{"uri":"http://127.0.0.1:1/data.bin","byteLength":4}]})";
+    Input* owner = InputManager::create_input(nullptr); MarkBuilder builder(owner);
+    SecurityIOClient guarded_client = {}; guarded_client.version = 1;
+    InputParseOptions options = {}; options.io = &guarded_client;
+    Url* cwd = get_current_dir(); Url* url = url_parse_with_base("virtual.gltf", cwd); url_destroy(cwd);
+    Input* guarded = input_from_source_n_with_name_parent(source, strlen(source), url,
+        builder.createString("scene3d-asset"), nullptr, nullptr, &options);
+    ASSERT_NE(guarded, nullptr); ASSERT_TRUE(guarded->parse_failed);
+    ASSERT_NE(guarded->parse_error_message, nullptr);
+    EXPECT_NE(strstr(guarded->parse_error_message, "network authority"), nullptr);
 }
 
 static void glb_test_word(StrBuf* out,uint32_t word) {
@@ -339,7 +379,8 @@ static StrBuf* glb_test_model(unsigned vertices) {
         "accessors":[{"bufferView":0,"componentType":5126,"count":%u,"type":"VEC3"},
         {"bufferView":0,"byteOffset":12,"componentType":5126,"count":%u,"type":"VEC2"}],
         "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1}}]}],
-        "nodes":[{"mesh":0}]})",vertices*20,vertices*20,vertices,vertices);
+        "nodes":[{"mesh":0}],"extras":{"author":"fixture"},
+        "extensions":{"TEST_unknown":{"note":"retained"}}})",vertices*20,vertices*20,vertices,vertices);
     while(json->length%4) strbuf_append_char(json,' ');
     StrBuf* glb=strbuf_new();strbuf_append_str(glb,"glTF");glb_test_word(glb,2);
     glb_test_word(glb,28+json->length+vertices*20);glb_test_word(glb,json->length);glb_test_word(glb,0x4e4f534a);
@@ -427,16 +468,109 @@ TEST_F(ModelInputTest, SceneAssetGlbOwnsBinaryGeometryAndPreservesUvOrientation)
     EXPECT_DOUBLE_EQ(geometry.get_attr("uvs").asArray().get(1).asFloat(),0.25);
 }
 
+TEST_F(ModelInputTest, GlbDocumentRetainsJsonAndOrderedInputOwnedChunks) {
+    StrBuf* glb=glb_test_model(3);
+    glb_test_word(glb,4);glb_test_word(glb,0x12345678);
+    strbuf_append_str_n(glb,"test",4);
+    glb_test_word(glb,0);glb_test_word(glb,0x12345679);
+    uint32_t length=(uint32_t)glb->length;
+    for(unsigned i=0;i<4;i++) glb->str[8+i]=(char)(length>>(8*i));
+    Input* input=parse(glb->str,"glb-document","model.glb",glb->length);
+    // source bytes may be released as soon as the input has been built.
+    memset(glb->str,0,glb->length);
+    strbuf_free(glb);
+    ASSERT_NE(input,nullptr);ASSERT_FALSE(input->parse_failed)<<input->parse_error_message;
+    ElementReader document(input->root);ASSERT_TRUE(document.hasTag("glb-document"));
+    MapReader json=document.get_attr("json").asMap();
+    EXPECT_STREQ(json.get("asset").asMap().get("version").cstring(),"2.0");
+    EXPECT_STREQ(json.get("extras").asMap().get("author").cstring(),"fixture");
+    EXPECT_STREQ(json.get("extensions").asMap().get("TEST_unknown").asMap().get("note").cstring(),"retained");
+    ASSERT_EQ(document.childCount(),3);
+    ElementReader bin=document.childAt(0).asElement(),extra=document.childAt(1).asElement();
+    EXPECT_EQ(bin.get_attr("kind").asInt(),0x004e4942);
+    Item bytes=bin.get_attr("data").item();ASSERT_EQ(get_type_id(bytes),LMD_TYPE_BINARY);
+    EXPECT_EQ(binary_length(bytes.get_binary()),60u);
+    EXPECT_EQ(extra.get_attr("kind").asInt(),0x12345678);
+    bytes=extra.get_attr("data").item();ASSERT_EQ(get_type_id(bytes),LMD_TYPE_BINARY);
+    ASSERT_EQ(binary_length(bytes.get_binary()),4u);
+    EXPECT_EQ(memcmp(binary_data(bytes.get_binary()),"test",4),0);
+    ElementReader empty=document.childAt(2).asElement();
+    EXPECT_EQ(empty.get_attr("kind").asInt(),0x12345679);
+    EXPECT_TRUE(empty.get_attr("data").isNull());
+    StrBuf* serialized=strbuf_new();const char* reason=nullptr;
+    ASSERT_TRUE(format_gltf_bytes(input->root,true,serialized,&reason)) << (reason?reason:"");
+    Input* roundtrip=parse(serialized->str,"glb-document","retained.glb",serialized->length);
+    strbuf_free(serialized);
+    ASSERT_NE(roundtrip,nullptr);ASSERT_FALSE(roundtrip->parse_failed)<<roundtrip->parse_error_message;
+    ElementReader retained(roundtrip->root);
+    EXPECT_STREQ(retained.get_attr("json").asMap().get("extensions").asMap().get("TEST_unknown").asMap().get("note").cstring(),"retained");
+    ASSERT_EQ(retained.childCount(),3);
+    Item opaque=retained.childAt(1).asElement().get_attr("data").item();
+    ASSERT_EQ(get_type_id(opaque),LMD_TYPE_BINARY);
+    EXPECT_EQ(binary_length(opaque.get_binary()),4u);
+    EXPECT_EQ(memcmp(binary_data(opaque.get_binary()),"test",4),0);
+    EXPECT_TRUE(retained.childAt(2).asElement().get_attr("data").isNull());
+}
+
+TEST_F(ModelInputTest, GlbDocumentExportRejectsInvalidEdits) {
+    Input* source=parse("{\"asset\":{\"version\":\"2.0\"},\"extras\":{\"note\":\"edited\",\"integer\":123456789012345678901234567890}}","json");
+    ASSERT_NE(source,nullptr);ASSERT_FALSE(source->parse_failed);
+    Input* owner=InputManager::create_input(nullptr);MarkBuilder b(owner);
+    auto reject=[&](Item document,const char* expected) {
+        StrBuf* out=strbuf_new();const char* reason=nullptr;
+        EXPECT_FALSE(format_gltf_bytes(document,true,out,&reason));ASSERT_NE(reason,nullptr);
+        EXPECT_NE(strstr(reason,expected),nullptr);EXPECT_EQ(out->length,0u);strbuf_free(out);
+    };
+    Item misaligned=b.element("chunk").attr("kind",1).attr("data",Item{.item=x2it(b.createBinary("abc",3))}).final();
+    reject(b.element("glb-document").attr("json",source->root).child(misaligned).final(),"chunk size");
+    Item bin=b.element("chunk").attr("kind",0x004e4942).final();
+    reject(b.element("glb-document").attr("json",source->root).child(bin).child(bin).final(),"duplicate GLB BIN");
+    Item unknown=b.element("chunk").attr("kind",1).final();
+    reject(b.element("glb-document").attr("json",source->root).child(unknown).child(bin).final(),"BIN must be the second");
+    Item json_chunk=b.element("chunk").attr("kind",0x4e4f534a).final();
+    reject(b.element("glb-document").attr("json",source->root).child(json_chunk).final(),"chunk kind");
+    reject(b.element("glb-document").attr("json",b.createString("not an object")).final(),"JSON-compatible");
+    Item document=b.element("glb-document").attr("json",source->root).final();
+    StrBuf* out=strbuf_new();const char* reason=nullptr;
+    ASSERT_TRUE(format_gltf_bytes(document,true,out,&reason));
+    EXPECT_NE(strstr(out->str+20,"123456789012345678901234567890"),nullptr);
+    Input* again=parse(out->str,"glb-document","edited.glb",out->length);strbuf_free(out);
+    ASSERT_NE(again,nullptr);ASSERT_FALSE(again->parse_failed);
+    EXPECT_STREQ(ElementReader(again->root).get_attr("json").asMap().get("extras").asMap().get("note").cstring(),"edited");
+}
+
 TEST_F(ModelInputTest, SceneAssetGlbRejectsCorruptContainers) {
     StrBuf* glb=glb_test_model(3);
+    uint32_t json_size=(uint8_t)glb->str[12]|((uint32_t)(uint8_t)glb->str[13]<<8)|
+        ((uint32_t)(uint8_t)glb->str[14]<<16)|((uint32_t)(uint8_t)glb->str[15]<<24);
+    size_t binary_offset=20+json_size;
+    StrBuf* reordered=strbuf_new();strbuf_append_str_n(reordered,glb->str,binary_offset);
+    glb_test_word(reordered,0);glb_test_word(reordered,0x12345678);
+    strbuf_append_str_n(reordered,glb->str+binary_offset,glb->length-binary_offset);
+    uint32_t reordered_size=(uint32_t)reordered->length;
+    for(unsigned i=0;i<4;i++) reordered->str[8+i]=(char)(reordered_size>>(8*i));
+    for(const char* type:{"scene3d-asset","glb-document"}) {
+        Input* invalid=parse(reordered->str,type,"reordered.glb",reordered->length);
+        ASSERT_NE(invalid,nullptr);EXPECT_TRUE(invalid->parse_failed);
+    }
+    strbuf_free(reordered);
     const unsigned offsets[]={0,4,8,12,16};
     for(unsigned offset:offsets) {
         SCOPED_TRACE(offset);char saved=glb->str[offset];glb->str[offset]^=1;
-        Input* input=parse(glb->str,"scene3d-asset","model.glb",glb->length);
-        ASSERT_NE(input,nullptr);EXPECT_TRUE(input->parse_failed);glb->str[offset]=saved;
+        for(const char* type:{"scene3d-asset","glb-document"}) {
+            Input* input=parse(glb->str,type,"model.glb",glb->length);
+            ASSERT_NE(input,nullptr);EXPECT_TRUE(input->parse_failed);
+        }
+        glb->str[offset]=saved;
     }
     Input* truncated=parse(glb->str,"scene3d-asset","model.glb",glb->length-1);
     ASSERT_NE(truncated,nullptr);EXPECT_TRUE(truncated->parse_failed);
+    char* version=strstr(glb->str+20,"\"version\":\"2.0\"");ASSERT_NE(version,nullptr);
+    version[strlen("\"version\":\"")]='1';
+    for(const char* type:{"scene3d-asset","glb-document"}) {
+        Input* input=parse(glb->str,type,"model.glb",glb->length);
+        ASSERT_NE(input,nullptr);EXPECT_TRUE(input->parse_failed);
+    }
     strbuf_free(glb);
 }
 
@@ -620,12 +754,14 @@ TEST_F(ModelInputTest, SceneAssetAnimationAuthoredChannelsPreserveExpandedTracks
         ASSERT_NE(input,nullptr);ASSERT_FALSE(input->parse_failed)<<input->parse_error_message;
         auto clip=ElementReader(input->root).findChildElement("animation-clip");
         ASSERT_EQ(clip.childCount(),c.channels*(c.skins+1));EXPECT_DOUBLE_EQ(clip.get_attr("duration").asFloat(),1);
+        EXPECT_EQ(clip.get_attr("gltf-animation").asInt(),0);
         for(unsigned channel=0;channel<c.channels;channel++) for(unsigned copy=0;copy<=c.skins;copy++) {
             auto track=clip.childAt(channel*(c.skins+1)+copy).asElement();char path[96];
             const char* property=channel%2?"scale":"position";
             if(copy) snprintf(path,sizeof(path),"asset-rig-%u-node-%u.%s",copy-1,channel/2+1,property);
             else snprintf(path,sizeof(path),"asset-node-%u.%s",channel/2+1,property);
             EXPECT_STREQ(track.get_attr("path").cstring(),path);
+            EXPECT_EQ(track.get_attr("gltf-channel").asInt(),channel);
             EXPECT_STREQ(track.get_attr("type").cstring(),"vector");
             EXPECT_STREQ(track.get_attr("interpolation").cstring(),"linear");
             auto times=track.get_attr("times").asArray(),values=track.get_attr("values").asArray();
@@ -1076,6 +1212,10 @@ TEST_F(ModelInputTest, SceneAssetPreservesTextureTransformsAndMapsEmissionAndPun
     auto matrix=root.findChildElement("resources").findChildElement("texture").get_attr("uv-transform").asArray();
     ASSERT_EQ(matrix.length(),6);EXPECT_DOUBLE_EQ(matrix.get(0).asFloat(),2);EXPECT_DOUBLE_EQ(matrix.get(2).asFloat(),.5);
     EXPECT_DOUBLE_EQ(matrix.get(4).asFloat(),2);EXPECT_DOUBLE_EQ(matrix.get(5).asFloat(),-1);
+    ElementReader texture=root.findChildElement("resources").findChildElement("texture");
+    EXPECT_DOUBLE_EQ(texture.get_attr("gltf-uv-offset").asArray().get(0).asFloat(),.5);
+    EXPECT_DOUBLE_EQ(texture.get_attr("gltf-uv-scale").asArray().get(1).asFloat(),2);
+    EXPECT_DOUBLE_EQ(texture.get_attr("gltf-uv-rotation").asFloat(),0);
     EXPECT_STREQ(material.get_attr("emissive").cstring(), "#ff0000");
     EXPECT_DOUBLE_EQ(material.get_attr("emissive-intensity").asFloat(), 3);
     ASSERT_EQ(light_count, 3u);
@@ -1243,14 +1383,459 @@ TEST_F(ModelInputTest, GltfExportRoundTripsImportedGeometryMaterialsAndLights) {
     }
 }
 
-TEST_F(ModelInputTest, GltfExportRefusesSkinsAndAnimationClips) {
+TEST_F(ModelInputTest, GlbExportEmbedsDataUriImagesInBinaryViews) {
+    Input* source=load_scene_asset("test/scene3d/assets/fidelity/model.gltf");
+    ASSERT_NE(source,nullptr);ASSERT_FALSE(source->parse_failed)<<source->parse_error_message;
+    StrBuf* out=strbuf_new();const char* error=nullptr;
+    ASSERT_TRUE(format_gltf_bytes(source->root,true,out,&error))<<error;
+    Input* document=parse(out->str,"glb-document","export.glb",out->length);
+    Input* again=parse(out->str,"scene3d-asset","export.glb",out->length);
+    strbuf_free(out);ASSERT_NE(document,nullptr);ASSERT_FALSE(document->parse_failed);
+    ASSERT_NE(again,nullptr);ASSERT_FALSE(again->parse_failed)<<again->parse_error_message;
+    ElementReader root(document->root);MapReader json=root.get_attr("json").asMap();
+    auto images=json.get("images").asArray();ASSERT_GT(images.length(),0);
+    auto image=images.get(0).asMap();EXPECT_STREQ(image.get("mimeType").cstring(),"image/png");
+    EXPECT_TRUE(image.get("uri").isNull());
+    int64_t view=image.get("bufferView").asInt();auto views=json.get("bufferViews").asArray();
+    ASSERT_GE(view,0);ASSERT_LT(view,views.length());
+    auto offset=views.get(view).asMap().get("byteOffset").asInt();
+    Item binary=root.childAt(0).asElement().get_attr("data").item();
+    ASSERT_EQ(get_type_id(binary),LMD_TYPE_BINARY);ASSERT_GE(offset,0);
+    ASSERT_GE(binary_length(binary.get_binary()),(size_t)offset+8);
+    EXPECT_EQ(memcmp(binary_data(binary.get_binary())+offset,"\x89PNG\r\n\x1a\n",8),0);
+    auto before=ElementReader(source->root).findChildElement("resources").findChildElement("texture").get_attr("src").cstring();
+    auto after=ElementReader(again->root).findChildElement("resources").findChildElement("texture").get_attr("src").cstring();
+    ASSERT_NE(before,nullptr);ASSERT_NE(after,nullptr);EXPECT_STREQ(before,after);
+}
+
+TEST_F(ModelInputTest, GlbExportEmbedsJpegDataUri) {
+    const uint8_t pixel[]={255,32,16};
+    ImagePixelView view={pixel,sizeof(pixel),sizeof(pixel),1,1,3,false};
+    ImageEncodeOptions options;image_encode_options_init(&options,IMAGE_CODEC_JPEG);
+    ImageEncoded jpeg={};ImageError image_error={};
+    ASSERT_EQ(image_encode_to_memory(nullptr,&view,&options,&jpeg,&image_error),IMAGE_OK)<<image_error.message;
+    char* encoded=base64_encode_alloc(jpeg.data,jpeg.length,BASE64_STD);ASSERT_NE(encoded,nullptr);
+    const char* original="data:image/png;base64,AAAA";const char* at=strstr(textured_extension_model,original);ASSERT_NE(at,nullptr);
+    StrBuf* model=strbuf_new();strbuf_append_str_n(model,textured_extension_model,at-textured_extension_model);
+    strbuf_append_str(model,"data:image/jpeg;base64,");strbuf_append_str(model,encoded);
+    strbuf_append_str(model,at+strlen(original));mem_free(encoded);image_free(jpeg.data);
+    Input* source=parse(model->str,"scene3d-asset","jpeg.gltf");strbuf_free(model);
+    ASSERT_NE(source,nullptr);ASSERT_FALSE(source->parse_failed)<<source->parse_error_message;
+    StrBuf* output=strbuf_new();const char* error=nullptr;
+    ASSERT_TRUE(format_gltf_bytes(source->root,true,output,&error))<<error;
+    Input* document=parse(output->str,"glb-document","jpeg.glb",output->length);strbuf_free(output);
+    ASSERT_NE(document,nullptr);ASSERT_FALSE(document->parse_failed)<<document->parse_error_message;
+    auto image=ElementReader(document->root).get_attr("json").asMap().get("images").asArray().get(0).asMap();
+    EXPECT_STREQ(image.get("mimeType").cstring(),"image/jpeg");EXPECT_TRUE(image.get("uri").isNull());
+    EXPECT_TRUE(image.get("bufferView").isInt());
+}
+
+TEST_F(ModelInputTest, GlbExportRejectsMalformedEmbeddedImageData) {
+    Input* owner=InputManager::create_input(nullptr);MarkBuilder builder(owner);
+    Item texture=builder.element("texture").attr("id","bad").attr("src","data:image/png;base64,@@@@").final();
+    Item resources=builder.element("resources").child(texture).final();
+    Item geometry=builder.element("geometry").attr("type","box").final();
+    Item material=builder.element("material").attr("type","basic").attr("texture","bad").final();
+    Item mesh=builder.element("mesh").child(geometry).child(material).final();
+    Item scene=builder.element("scene").child(resources).child(mesh).final();
+    StrBuf* output=strbuf_new();const char* error=nullptr;
+    EXPECT_FALSE(format_gltf_bytes(scene,true,output,&error));
+    ASSERT_NE(error,nullptr);EXPECT_NE(strstr(error,"invalid embedded texture"),nullptr);
+    strbuf_free(output);
+}
+
+TEST_F(ModelInputTest, GltfExportRoundTripsNodeTransformAnimation) {
+    Input* owner=InputManager::create_input(nullptr);MarkBuilder b(owner);
+    const double times[]={0,2},positions[]={0,0,0,2,4,6},tangents[]={0,1,0,1,0,0};
+    const double rotations[]={0,0,0,1,0,0.7071067811865476,0,0.7071067811865476};
+    const double scales[]={1,1,1,2,2,2};
+    Item position=b.element("keyframe-track").attr("path","cube.position").attr("type","vector")
+        .attr("interpolation","hermite").attr("times",model_numbers(b,times,2)).attr("values",model_numbers(b,positions,6))
+        .attr("in-tangents",model_numbers(b,tangents,6)).attr("out-tangents",model_numbers(b,tangents,6)).final();
+    Item rotation=b.element("keyframe-track").attr("path","cube.quaternion").attr("type","quaternion")
+        .attr("interpolation","linear").attr("times",model_numbers(b,times,2)).attr("values",model_numbers(b,rotations,8)).final();
+    Item scale=b.element("keyframe-track").attr("path","cube.scale").attr("type","vector")
+        .attr("interpolation","discrete").attr("times",model_numbers(b,times,2)).attr("values",model_numbers(b,scales,6)).final();
+    Item clip=b.element("animation-clip").attr("id","move").child(position).child(rotation).child(scale).final();
+    Item node=b.element("group").attr("id","cube").final();
+    // the clip precedes its node so the exporter must resolve paths after traversal.
+    Item scene=b.element("scene").child(clip).child(node).final();
+    for(bool binary:{false,true}) {
+        StrBuf* output=strbuf_new();const char* error=nullptr;
+        ASSERT_TRUE(format_gltf_bytes(scene,binary,output,&error))<<error;
+        Input* parsed=parse(output->str,"scene3d-asset",binary?"motion.glb":"motion.gltf",output->length);
+        strbuf_free(output);ASSERT_NE(parsed,nullptr);ASSERT_FALSE(parsed->parse_failed)<<parsed->parse_error_message;
+        lam::ArrayList<ElementReader> clips;model_elements(ElementReader(parsed->root),"animation-clip",&clips);
+        ASSERT_EQ(clips.size(),1u);EXPECT_STREQ(clips[0].get_attr("label").cstring(),"move");
+        ASSERT_EQ(clips[0].childCount(),3);
+        auto first=clips[0].childAt(0).asElement();
+        EXPECT_STREQ(first.get_attr("interpolation").cstring(),"hermite");
+        EXPECT_DOUBLE_EQ(first.get_attr("times").asArray().get(1).asFloat(),2);
+        EXPECT_DOUBLE_EQ(first.get_attr("values").asArray().get(5).asFloat(),6);
+        EXPECT_DOUBLE_EQ(first.get_attr("in-tangents").asArray().get(1).asFloat(),1);
+        EXPECT_STREQ(clips[0].childAt(1).asElement().get_attr("interpolation").cstring(),"linear");
+        EXPECT_STREQ(clips[0].childAt(2).asElement().get_attr("interpolation").cstring(),"discrete");
+    }
+}
+
+TEST_F(ModelInputTest, GltfExportRejectsInvalidNodeAnimationTracks) {
+    Input* owner=InputManager::create_input(nullptr);MarkBuilder b(owner);
+    const double times[]={0,2},close_times[]={1,1.000000001},values[]={0,0,0,1,1,1};
+    const double bad_quaternion[]={0,0,0,0,0,0,0,1};
+    const double matrix[]={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+    auto track=[&](const char* path,const char* kind,Item ts,Item vs) {
+        return b.element("keyframe-track").attr("path",path).attr("type",kind).attr("times",ts).attr("values",vs).final();
+    };
+    auto reject=[&](Item first,Item target,Item second,const char* reason) {
+        auto clip=b.element("animation-clip");clip.child(first);if(get_type_id(second)!=LMD_TYPE_NULL) clip.child(second);
+        Item scene=b.element("scene").child(clip.final()).child(target).final();
+        StrBuf* output=strbuf_new();const char* error=nullptr;
+        EXPECT_FALSE(format_gltf_bytes(scene,true,output,&error));
+        ASSERT_NE(error,nullptr);EXPECT_NE(strstr(error,reason),nullptr);strbuf_free(output);
+    };
+    Item ts=model_numbers(b,times,2),vs=model_numbers(b,values,6),node=b.element("group").attr("id","cube").final();
+    Item valid=track("cube.position","vector",ts,vs);
+    reject(track("missing.position","vector",ts,vs),node,ItemNull,"target");
+    reject(track("cube.color","vector",ts,vs),node,ItemNull,"property");
+    reject(valid,node,valid,"duplicate");
+    reject(valid,b.element("group").attr("id","cube").attr("matrix",model_numbers(b,matrix,16)).final(),ItemNull,"matrix");
+    reject(track("cube.position","vector",model_numbers(b,close_times,2),vs),node,ItemNull,"float32");
+    reject(track("cube.quaternion","quaternion",ts,model_numbers(b,bad_quaternion,8)),node,ItemNull,"normalized");
+}
+
+TEST_F(ModelInputTest, GltfExportRoundTripsMorphTargetsAndWeightAnimation) {
+    Input* owner=InputManager::create_input(nullptr);MarkBuilder b(owner);
+    const double positions[]={0,0,0,1,0,0,0,1,0},delta[]={0,0,0,0,0,1,0,0,0, 0,0,0,0,0,2,0,0,0};
+    const double initial[]={0.25,0.5},times[]={0,1},weights[]={0,0.25,1,0.75},tangents[]={0,0.5,0.25,0};
+    Item geometry=b.element("geometry").attr("type","buffer").attr("positions",model_numbers(b,positions,9))
+        .attr("morph-positions",model_numbers(b,delta,18)).final();
+    Item material=b.element("material").attr("type","basic").final();
+    Item mesh=b.element("mesh").attr("id","face").attr("morph-weights",model_numbers(b,initial,2)).child(geometry).child(material).final();
+    Item track=b.element("keyframe-track").attr("path","face.morph-weights").attr("type","vector")
+        .attr("interpolation","hermite").attr("times",model_numbers(b,times,2)).attr("values",model_numbers(b,weights,4))
+        .attr("in-tangents",model_numbers(b,tangents,4)).attr("out-tangents",model_numbers(b,tangents,4)).final();
+    Item clip=b.element("animation-clip").attr("id","expression").child(track).final();
+    Item scene=b.element("scene").child(mesh).child(clip).final();
+    for(bool binary:{false,true}) {
+        StrBuf* output=strbuf_new();const char* error=nullptr;
+        ASSERT_TRUE(format_gltf_bytes(scene,binary,output,&error))<<error;
+        Input* parsed=parse(output->str,"scene3d-asset",binary?"morph.glb":"morph.gltf",output->length);
+        strbuf_free(output);ASSERT_NE(parsed,nullptr);ASSERT_FALSE(parsed->parse_failed)<<parsed->parse_error_message;
+        lam::ArrayList<ElementReader> geometries,meshes,clips;
+        model_elements(ElementReader(parsed->root),"geometry",&geometries);
+        model_elements(ElementReader(parsed->root),"mesh",&meshes);
+        model_elements(ElementReader(parsed->root),"animation-clip",&clips);
+        ASSERT_EQ(geometries.size(),1u);ASSERT_EQ(meshes.size(),1u);ASSERT_EQ(clips.size(),1u);
+        EXPECT_DOUBLE_EQ(geometries[0].get_attr("morph-positions").asArray().get(5).asFloat(),1);
+        EXPECT_DOUBLE_EQ(geometries[0].get_attr("morph-positions").asArray().get(14).asFloat(),2);
+        EXPECT_DOUBLE_EQ(meshes[0].get_attr("morph-weights").asArray().get(0).asFloat(),0.25);
+        EXPECT_DOUBLE_EQ(meshes[0].get_attr("morph-weights").asArray().get(1).asFloat(),0.5);
+        ASSERT_EQ(clips[0].childCount(),1);
+        auto result=clips[0].childAt(0).asElement();
+        EXPECT_NE(strstr(result.get_attr("path").cstring(),".morph-weights"),nullptr);
+        EXPECT_STREQ(result.get_attr("interpolation").cstring(),"hermite");
+        EXPECT_DOUBLE_EQ(result.get_attr("values").asArray().get(3).asFloat(),0.75);
+        EXPECT_DOUBLE_EQ(result.get_attr("in-tangents").asArray().get(1).asFloat(),0.5);
+    }
+}
+
+TEST_F(ModelInputTest, GltfExportPreservesMultipleMorphTargetsAndWeightTracks) {
+    Input* owner=InputManager::create_input(nullptr);MarkBuilder b(owner);
+    const double positions[]={0,0,0,1,0,0,0,1,0};
+    const double delta[]={0,0,0,0,0,1,0,0,0, 0,0,0,0,0,2,0,0,0, 0,0,0,0,0,3,0,0,0};
+    const double weights[]={0.1,0.2,0.3},times[]={0,1},animated[]={0,0,0,1,0.5,0.25};
+    Item geometry=b.element("geometry").attr("type","buffer").attr("positions",model_numbers(b,positions,9))
+        .attr("morph-positions",model_numbers(b,delta,27)).final();
+    Item material=b.element("material").attr("type","basic").final();
+    Item mesh=b.element("mesh").attr("id","face").attr("morph-weights",model_numbers(b,weights,3)).child(geometry).child(material).final();
+    Item track=b.element("keyframe-track").attr("path","face.morph-weights").attr("type","vector")
+        .attr("times",model_numbers(b,times,2)).attr("values",model_numbers(b,animated,6)).final();
+    Item scene=b.element("scene").child(mesh).child(b.element("animation-clip").child(track).final()).final();
+    StrBuf* output=strbuf_new();const char* error=nullptr;
+    ASSERT_TRUE(format_gltf_bytes(scene,true,output,&error)) << (error?error:"");
+    Input* parsed=parse(output->str,"glb-document","many-morphs.glb",output->length);strbuf_free(output);
+    ASSERT_NE(parsed,nullptr);ASSERT_FALSE(parsed->parse_failed)<<parsed->parse_error_message;
+    MapReader json=ElementReader(parsed->root).get_attr("json").asMap();
+    ArrayReader targets=json.get("meshes").asArray().get(0).asMap().get("primitives").asArray().get(0).asMap().get("targets").asArray();
+    ASSERT_EQ(targets.length(),3);
+    EXPECT_NE(targets.get(0).asMap().get("POSITION").asInt(),targets.get(2).asMap().get("POSITION").asInt());
+    auto sampler=json.get("animations").asArray().get(0).asMap().get("samplers").asArray().get(0).asMap();
+    int accessor=sampler.get("output").asInt();
+    EXPECT_EQ(json.get("accessors").asArray().get(accessor).asMap().get("count").asInt(),6);
+}
+
+TEST_F(ModelInputTest, GltfExportAcceptsAvatarSizedMorphSets) {
+    Input* owner=InputManager::create_input(nullptr);MarkBuilder b(owner);
+    const double positions[]={0,0,0,1,0,0,0,1,0};
+    // The upstream VRM twist sample has 57 face targets.
+    double deltas[57*9]={},weights[57]={};
+    for(unsigned i=0;i<57;i++) deltas[i*9+2]=(double)i/57;
+    Item material=b.element("material").attr("type","basic").final();
+    Item geometry=b.element("geometry").attr("type","buffer").attr("positions",model_numbers(b,positions,9))
+        .attr("morph-positions",model_numbers(b,deltas,57*9)).final();
+    Item other_geometry=b.element("geometry").attr("type","buffer").attr("positions",model_numbers(b,positions,9))
+        .attr("morph-positions",model_numbers(b,deltas,9)).final();
+    Item other=b.element("mesh").attr("morph-weights",model_numbers(b,weights,1)).child(other_geometry).child(material).final();
+    Item mesh=b.element("mesh").attr("morph-weights",model_numbers(b,weights,57)).child(geometry).child(material).final();
+    StrBuf* output=strbuf_new();const char* error=nullptr;
+    ASSERT_TRUE(format_gltf_bytes(b.element("scene").child(other).child(mesh).final(),true,output,&error)) << (error?error:"");
+    Input* parsed=parse(output->str,"glb-document","avatar-morphs.glb",output->length);strbuf_free(output);
+    ASSERT_NE(parsed,nullptr);ASSERT_FALSE(parsed->parse_failed)<<parsed->parse_error_message;
+    MapReader json=ElementReader(parsed->root).get_attr("json").asMap();
+    auto targets=json.get("meshes").asArray().get(1).asMap().get("primitives").asArray().get(0).asMap().get("targets").asArray();
+    EXPECT_EQ(targets.length(),57);
+    EXPECT_NE(targets.get(0).asMap().get("POSITION").asInt(),targets.get(56).asMap().get("POSITION").asInt());
+    auto other_targets=json.get("meshes").asArray().get(0).asMap().get("primitives").asArray().get(0).asMap().get("targets").asArray();
+    ASSERT_EQ(other_targets.length(),1);
+    EXPECT_NE(other_targets.get(0).asMap().get("POSITION").asInt(),targets.get(0).asMap().get("POSITION").asInt());
+}
+
+TEST_F(ModelInputTest, GltfExportRejectsInvalidMorphData) {
+    Input* owner=InputManager::create_input(nullptr);MarkBuilder b(owner);
+    const double positions[]={0,0,0,1,0,0,0,1,0},delta[]={0,0,0,0,0,1,0,0,0};
+    const double weights[]={0.25,0.75},matrix[]={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+    Item material=b.element("material").attr("type","basic").final();
+    auto geometry=[&](size_t count) {
+        return b.element("geometry").attr("type","buffer").attr("positions",model_numbers(b,positions,9))
+            .attr("morph-positions",model_numbers(b,delta,count)).final();
+    };
+    auto reject=[&](Item mesh,const char* reason) {
+        Item scene=b.element("scene").child(mesh).final();StrBuf* output=strbuf_new();const char* error=nullptr;
+        EXPECT_FALSE(format_gltf_bytes(scene,true,output,&error));ASSERT_NE(error,nullptr);
+        EXPECT_NE(strstr(error,reason),nullptr);strbuf_free(output);
+    };
+    reject(b.element("mesh").child(geometry(3)).child(material).final(),"component counts");
+    reject(b.element("mesh").attr("morph-weights",model_numbers(b,weights,2)).child(geometry(9)).child(material).final(),"morph weights");
+    reject(b.element("mesh").attr("instances",model_numbers(b,matrix,16)).child(geometry(9)).child(material).final(),"instanced morph");
+}
+
+TEST_F(ModelInputTest, GltfExportChecksFloat32GeometryAndNormalizesLargeNormals) {
+    Input* owner=InputManager::create_input(nullptr);MarkBuilder b(owner);
+    const double positions[]={0,0,0,1,0,0,0,1,0},huge_positions[]={0,0,0,1e100,0,0,0,1,0};
+    const double normals[]={1e25,0,0,1e25,0,0,1e25,0,0},uvs[]={0,0,1e100,0,0,1};
+    const double huge_size[]={1e100,1,1},tiny_size[]={1e-100,1,1};
+    Item material=b.element("material").attr("type","basic").final();
+    auto scene=[&](Item geometry) {
+        return b.element("scene").child(b.element("mesh").child(geometry).child(material).final()).final();
+    };
+    auto reject=[&](Item geometry) {
+        for(bool binary:{false,true}) {
+            StrBuf* output=strbuf_new();const char* reason=nullptr;
+            EXPECT_FALSE(format_gltf_bytes(scene(geometry),binary,output,&reason));
+            ASSERT_NE(reason,nullptr);EXPECT_NE(strstr(reason,"float range"),nullptr);strbuf_free(output);
+        }
+    };
+    reject(b.element("geometry").attr("type","buffer").attr("positions",model_numbers(b,huge_positions,9))
+        .attr("normals",model_numbers(b,normals,9)).final());
+    reject(b.element("geometry").attr("type","buffer").attr("positions",model_numbers(b,positions,9))
+        .attr("normals",model_numbers(b,normals,9)).attr("uvs",model_numbers(b,uvs,6)).final());
+    reject(b.element("geometry").attr("type","box").attr("size",model_numbers(b,huge_size,3)).final());
+    reject(b.element("geometry").attr("type","box").attr("size",model_numbers(b,tiny_size,3)).final());
+    Item shape=b.element("geometry").attr("type","buffer").attr("positions",model_numbers(b,positions,9))
+        .attr("normals",model_numbers(b,normals,9)).final();
+    StrBuf* output=strbuf_new();const char* reason=nullptr;
+    ASSERT_TRUE(format_gltf_bytes(scene(shape),true,output,&reason))<<(reason?reason:"");
+    Input* imported=parse(output->str,"scene3d-asset","large-normal.glb",output->length);strbuf_free(output);
+    ASSERT_NE(imported,nullptr);ASSERT_FALSE(imported->parse_failed)<<imported->parse_error_message;
+    lam::ArrayList<ElementReader> geometries;model_elements(ElementReader(imported->root),"geometry",&geometries);
+    ASSERT_EQ(geometries.size(),1u);
+    EXPECT_DOUBLE_EQ(geometries[0].get_attr("normals").asArray().get(0).asFloat(),1);
+}
+
+TEST_F(ModelInputTest, GltfExportRoundTripsRiggedAnimation) {
     Input* rigged = load_scene_asset("test/demo/scene3d/assets/loading/articulated.gltf");
     ASSERT_NE(rigged, nullptr); ASSERT_FALSE(rigged->parse_failed);
-    StrBuf* out = strbuf_new(); const char* error = nullptr;
-    EXPECT_FALSE(format_gltf_bytes(rigged->root, false, out, &error));
-    ASSERT_NE(error, nullptr);
-    EXPECT_TRUE(strstr(error, "skin") || strstr(error, "skeleton") || strstr(error, "animation")) << error;
-    strbuf_free(out);
+    for(bool binary:{false,true}) {
+        StrBuf* out=strbuf_new();const char* error=nullptr;
+        ASSERT_TRUE(format_gltf_bytes(rigged->root,binary,out,&error))<<error;
+        Input* parsed=parse(out->str,"scene3d-asset",binary?"rig.glb":"rig.gltf",out->length);
+        strbuf_free(out);ASSERT_NE(parsed,nullptr);ASSERT_FALSE(parsed->parse_failed)<<parsed->parse_error_message;
+        lam::ArrayList<ElementReader> geometry,meshes,skeletons,clips;
+        model_elements(ElementReader(parsed->root),"geometry",&geometry);
+        model_elements(ElementReader(parsed->root),"mesh",&meshes);
+        model_elements(ElementReader(parsed->root),"skeleton",&skeletons);
+        model_elements(ElementReader(parsed->root),"animation-clip",&clips);
+        ASSERT_EQ(skeletons.size(),1u);ASSERT_EQ(clips.size(),1u);
+        bool skinned=false,morphed=false;
+        for(auto& value:geometry) {
+            skinned|=!value.get_attr("skin-indices").isNull()&&!value.get_attr("skin-weights").isNull();
+            morphed|=!value.get_attr("morph-positions").isNull();
+        }
+        EXPECT_TRUE(skinned);EXPECT_TRUE(morphed);
+        EXPECT_GT(clips[0].childCount(),0);
+        bool bound=false;for(auto& mesh:meshes) bound|=!mesh.get_attr("skeleton").isNull();
+        EXPECT_TRUE(bound);
+    }
+}
+
+TEST_F(ModelInputTest, GltfExportRejectsInvalidSkinBindings) {
+    Input* owner=InputManager::create_input(nullptr);MarkBuilder b(owner);
+    const double positions[]={0,0,0,1,0,0,0,1,0},joints[]={0,0,0,0,0,0,0,0,0,0,0,0};
+    const double bad_joints[]={2,0,0,0,0,0,0,0,0,0,0,0},weights[]={1,0,0,0,1,0,0,0,1,0,0,0};
+    const double bad_weights[]={0.5,0,0,0,1,0,0,0,1,0,0,0};
+    const double identity[]={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+    const double rounded_singular[]={1,1,0,0,1,1.000000001,0,0,0,0,1,0,0,0,0,1};
+    auto geometry=[&](const double* indices,const double* amounts) {
+        return b.element("geometry").attr("type","buffer").attr("positions",model_numbers(b,positions,9))
+            .attr("skin-indices",model_numbers(b,indices,12)).attr("skin-weights",model_numbers(b,amounts,12)).final();
+    };
+    auto skeleton=[&](bool authored) {
+        auto bone=b.element("bone");bone.attr("id","joint");
+        if(authored) bone.attr("inverse-bind-matrix",model_numbers(b,identity,16));
+        return b.element("skeleton").attr("id","rig").child(bone.final()).final();
+    };
+    auto reject=[&](Item shape,Item rig,const char* name,const char* reason) {
+        Item material=b.element("material").attr("type","basic").final();
+        Item mesh=b.element("mesh").attr("skeleton",name).child(shape).child(material).final();
+        Item scene=b.element("scene").child(mesh).child(rig).final();
+        StrBuf* output=strbuf_new();const char* error=nullptr;
+        EXPECT_FALSE(format_gltf_bytes(scene,true,output,&error));ASSERT_NE(error,nullptr);
+        EXPECT_NE(strstr(error,reason),nullptr);strbuf_free(output);
+    };
+    reject(geometry(bad_joints,weights),skeleton(true),"rig","exceeds skeleton");
+    reject(geometry(joints,bad_weights),skeleton(true),"rig","sum to one");
+    reject(geometry(joints,weights),skeleton(true),"missing","one skeleton");
+    Item rounded_bone=b.element("bone").attr("inverse-bind-matrix",model_numbers(b,rounded_singular,16)).final();
+    Item rounded_rig=b.element("skeleton").attr("id","rig").child(rounded_bone).final();
+    reject(geometry(joints,weights),rounded_rig,"rig","invertible");
+    const double singular[]={0,1,1};
+    Item singular_bone=b.element("bone").attr("scale",model_numbers(b,singular,3)).final();
+    Item singular_rig=b.element("skeleton").attr("id","rig").child(singular_bone).final();
+    reject(geometry(joints,weights),singular_rig,"rig","invertible");
+}
+
+TEST_F(ModelInputTest, GltfExportInfersBindFromMeshAndBoneWorldTransforms) {
+    Input* owner=InputManager::create_input(nullptr);MarkBuilder b(owner);
+    const double positions[]={0,0,0,1,0,0,0,1,0},indices[]={0,0,0,0,0,0,0,0,0,0,0,0};
+    const double weights[]={1,0,0,0,1,0,0,0,1,0,0,0},root_pos[]={10,0,0},rig_pos[]={0,2,0};
+    const double bone_pos[]={1,0,0},mesh_group_pos[]={0,0,3},mesh_pos[]={2,0,0};
+    Item geometry=b.element("geometry").attr("type","buffer").attr("positions",model_numbers(b,positions,9))
+        .attr("skin-indices",model_numbers(b,indices,12)).attr("skin-weights",model_numbers(b,weights,12)).final();
+    Item material=b.element("material").attr("type","basic").final();
+    Item mesh=b.element("mesh").attr("skeleton","rig").attr("position",model_numbers(b,mesh_pos,3))
+        .child(geometry).child(material).final();
+    Item bone=b.element("bone").attr("position",model_numbers(b,bone_pos,3)).final();
+    Item rig=b.element("skeleton").attr("id","rig").attr("position",model_numbers(b,rig_pos,3)).child(bone).final();
+    Item group=b.element("group").attr("position",model_numbers(b,mesh_group_pos,3)).child(mesh).final();
+    Item scene=b.element("scene").attr("position",model_numbers(b,root_pos,3)).child(rig).child(group).final();
+    auto check=[&](Item value,unsigned skin_index,const float* expected) {
+        StrBuf* bytes=strbuf_new();const char* reason=nullptr;
+        ASSERT_TRUE(format_gltf_bytes(value,true,bytes,&reason))<<(reason?reason:"");
+        Input* document=parse(bytes->str,"glb-document","inferred.glb",bytes->length);strbuf_free(bytes);
+        ASSERT_NE(document,nullptr);ASSERT_FALSE(document->parse_failed)<<document->parse_error_message;
+        ElementReader root(document->root);MapReader json=root.get_attr("json").asMap();
+        int accessor=json.get("skins").asArray().get(skin_index).asMap().get("inverseBindMatrices").asInt();
+        int view=json.get("accessors").asArray().get(accessor).asMap().get("bufferView").asInt();
+        size_t offset=json.get("bufferViews").asArray().get(view).asMap().get("byteOffset").asInt();
+        Item bin=root.childAt(0).asElement().get_attr("data").item();
+        ASSERT_EQ(get_type_id(bin),LMD_TYPE_BINARY);ASSERT_GE(binary_length(bin.get_binary()),offset+64);
+        float matrix[16];memcpy(matrix,binary_data(bin.get_binary())+offset,sizeof(matrix));
+        for(unsigned i=0;i<16;i++) EXPECT_NEAR(matrix[i],expected[i],1e-5)<<i;
+    };
+    const float translation[]={1,0,0,0, 0,1,0,0, 0,0,1,0, 1,-2,3,1};
+    check(scene,0,translation);
+    const double quaternion[]={0,0,0.7071067811865476,0.7071067811865476},scale[]={2,1,1};
+    Item rotated=b.element("bone").attr("quaternion",model_numbers(b,quaternion,4))
+        .attr("scale",model_numbers(b,scale,3)).final();
+    Item rotated_rig=b.element("skeleton").attr("id","rig").child(rotated).final();
+    Item rotated_scene=b.element("scene").child(rotated_rig).child(mesh).final();
+    const float rotated_bind[]={0,-1,0,0, .5,0,0,0, 0,0,1,0, 0,-2,0,1};
+    check(rotated_scene,0,rotated_bind);
+    const double other_pos[]={3,0,0};
+    Item other=b.element("mesh").attr("skeleton","rig").attr("position",model_numbers(b,other_pos,3))
+        .child(geometry).child(material).final();
+    Item shared=b.element("scene").child(rig).child(mesh).child(other).final();
+    const float first_bind[]={1,0,0,0, 0,1,0,0, 0,0,1,0, 1,-2,0,1};
+    const float second_bind[]={1,0,0,0, 0,1,0,0, 0,0,1,0, 2,-2,0,1};
+    check(shared,0,first_bind);check(shared,1,second_bind);
+}
+
+TEST_F(ModelInputTest, GltfExportRoundTripsSkinAtBoneLimit) {
+    Input* owner=InputManager::create_input(nullptr);MarkBuilder b(owner);
+    const double positions[]={0,0,0,1,0,0,0,1,0},indices[]={0,0,0,0,0,0,0,0,0,0,0,0};
+    const double weights[]={1,0,0,0,1,0,0,0,1,0,0,0};
+    const double times[]={0,1},translation[]={0,0,0,1,0,0};
+    auto skeleton=b.element("skeleton");skeleton.attr("id","rig");
+    for(unsigned i=0;i<SCENE3D_SKIN_BONE_LIMIT;i++) skeleton.child(b.element("bone").final());
+    Item geometry=b.element("geometry").attr("type","buffer").attr("positions",model_numbers(b,positions,9))
+        .attr("skin-indices",model_numbers(b,indices,12)).attr("skin-weights",model_numbers(b,weights,12)).final();
+    Item material=b.element("material").attr("type","basic").final();
+    Item mesh=b.element("mesh").attr("skeleton","rig").child(geometry).child(material).final();
+    Item track=b.element("keyframe-track").attr("path","rig.position").attr("type","vector")
+        .attr("times",model_numbers(b,times,2)).attr("values",model_numbers(b,translation,6)).final();
+    Item clip=b.element("animation-clip").attr("id","move-rig").child(track).final();
+    Item scene=b.element("scene").child(skeleton.final()).child(mesh).child(clip).final();
+    StrBuf* output=strbuf_new();const char* reason=nullptr;
+    ASSERT_TRUE(format_gltf_bytes(scene,true,output,&reason))<<(reason?reason:"");
+    Input* parsed=parse(output->str,"scene3d-asset","bone-limit.glb",output->length);strbuf_free(output);
+    ASSERT_NE(parsed,nullptr);ASSERT_FALSE(parsed->parse_failed)<<parsed->parse_error_message;
+    lam::ArrayList<ElementReader> bones,groups,tracks;
+    model_elements(ElementReader(parsed->root),"bone",&bones);
+    model_elements(ElementReader(parsed->root),"bone-group",&groups);
+    model_elements(ElementReader(parsed->root),"keyframe-track",&tracks);
+    EXPECT_EQ(bones.size(),SCENE3D_SKIN_BONE_LIMIT);EXPECT_EQ(groups.size(),1u);
+    bool animated_group=false;
+    for(auto& item:tracks) {
+        const char* path=item.get_attr("path").cstring();
+        animated_group|=path&&strstr(path,"asset-rig-0-node-")&&strstr(path,".position");
+    }
+    EXPECT_TRUE(animated_group);
+    StrBuf* reexport=strbuf_new();reason=nullptr;
+    ASSERT_TRUE(format_gltf_bytes(parsed->root,true,reexport,&reason))<<(reason?reason:"");
+    Input* again=parse(reexport->str,"scene3d-asset","bone-limit-again.glb",reexport->length);strbuf_free(reexport);
+    ASSERT_NE(again,nullptr);ASSERT_FALSE(again->parse_failed)<<again->parse_error_message;
+}
+
+TEST_F(ModelInputTest, GltfExportPreservesSceneRootTransform) {
+    Input* owner=InputManager::create_input(nullptr);MarkBuilder b(owner);
+    const double position[]={3,4,5},times[]={0,1},values[]={3,4,5,6,7,8};
+    Item geometry=b.element("geometry").attr("type","box").final();
+    Item material=b.element("material").attr("type","basic").final();
+    Item mesh=b.element("mesh").child(geometry).child(material).final();
+    Item track=b.element("keyframe-track").attr("path","root.position").attr("type","vector")
+        .attr("times",model_numbers(b,times,2)).attr("values",model_numbers(b,values,6)).final();
+    Item clip=b.element("animation-clip").attr("id","root-move").child(track).final();
+    Item scene=b.element("scene").attr("id","root").attr("position",model_numbers(b,position,3)).child(mesh).child(clip).final();
+    StrBuf* out=strbuf_new();const char* reason=nullptr;
+    ASSERT_TRUE(format_gltf_bytes(scene,false,out,&reason))<<(reason?reason:"");
+    Input* json=parse(out->str,"json");strbuf_free(out);
+    ASSERT_NE(json,nullptr);ASSERT_FALSE(json->parse_failed);
+    MapReader document=ItemReader(json->root.to_const()).asMap();
+    int root=document.get("scenes").asArray().get(0).asMap().get("nodes").asArray().get(0).asInt();
+    ArrayReader translation=document.get("nodes").asArray().get(root).asMap().get("translation").asArray();
+    ASSERT_EQ(translation.length(),3);EXPECT_EQ(translation.get(0).asInt(),3);
+    EXPECT_EQ(translation.get(1).asInt(),4);EXPECT_EQ(translation.get(2).asInt(),5);
+    EXPECT_EQ(document.get("animations").asArray().get(0).asMap().get("channels").asArray().get(0)
+        .asMap().get("target").asMap().get("node").asInt(),root);
+}
+
+TEST_F(ModelInputTest, GltfExportPreservesAnimationTrailingHold) {
+    Input* owner=InputManager::create_input(nullptr);MarkBuilder b(owner);
+    const double times[]={0,1},values[]={0,0,0,1,2,3},in[]={0,0,0,2,0,0},out[]={1,0,0,3,0,0};
+    Item track=b.element("keyframe-track").attr("path","node.position").attr("type","vector")
+        .attr("interpolation","hermite").attr("times",model_numbers(b,times,2))
+        .attr("values",model_numbers(b,values,6)).attr("in-tangents",model_numbers(b,in,6))
+        .attr("out-tangents",model_numbers(b,out,6)).final();
+    Item node=b.element("group").attr("id","node").final();
+    auto scene=[&](double duration) {
+        return b.element("scene").child(node).child(b.element("animation-clip").attr("id","hold")
+            .attr("duration",duration).child(track).final()).final();
+    };
+    StrBuf* output=strbuf_new();const char* reason=nullptr;
+    ASSERT_TRUE(format_gltf_bytes(scene(2),true,output,&reason))<<(reason?reason:"");
+    Input* imported=parse(output->str,"scene3d-asset","hold.glb",output->length);strbuf_free(output);
+    ASSERT_NE(imported,nullptr);ASSERT_FALSE(imported->parse_failed)<<imported->parse_error_message;
+    lam::ArrayList<ElementReader> clips;model_elements(ElementReader(imported->root),"animation-clip",&clips);
+    ASSERT_EQ(clips.size(),1u);EXPECT_DOUBLE_EQ(clips[0].get_attr("duration").asFloat(),2);
+    ASSERT_EQ(clips[0].childCount(),1);ElementReader result=clips[0].childAt(0).asElement();
+    ArrayReader result_times=result.get_attr("times").asArray(),result_values=result.get_attr("values").asArray();
+    ArrayReader incoming=result.get_attr("in-tangents").asArray(),outgoing=result.get_attr("out-tangents").asArray();
+    ASSERT_EQ(result_times.length(),3);EXPECT_DOUBLE_EQ(result_times.get(2).asFloat(),2);
+    EXPECT_DOUBLE_EQ(result_values.get(6).asFloat(),1);EXPECT_DOUBLE_EQ(incoming.get(3).asFloat(),2);
+    EXPECT_DOUBLE_EQ(outgoing.get(3).asFloat(),0);EXPECT_DOUBLE_EQ(incoming.get(6).asFloat(),0);
+    StrBuf* rejected=strbuf_new();reason=nullptr;
+    EXPECT_FALSE(format_gltf_bytes(scene(.5),true,rejected,&reason));ASSERT_NE(reason,nullptr);
+    EXPECT_NE(strstr(reason,"duration"),nullptr);strbuf_free(rejected);
 }
 
 TEST_F(ModelInputTest, SceneAssetKeepsIndependentUvsRgbaCamerasAndStaticRoundTrips) {
@@ -1382,10 +1967,40 @@ TEST_F(ModelInputTest, PointAndLinePrimitivesKeepSourceCoordinatesAndShareTheirU
         EXPECT_NEAR(g.get_attr("uvs1").asArray().get(1).asFloat(),.75,1e-6);EXPECT_NEAR(g.get_attr("colors").asArray().get(3).asFloat(),.5,1e-6);
     }
     lam::ArrayList<ElementReader> materials;model_elements(root,"material",&materials);bool found=false;
-    for(auto& m:materials) if(!strcmp(m.get_attr("id").cstring(),material)) {found=true;EXPECT_STREQ(m.get_attr("type").cstring(),"basic");EXPECT_FALSE(m.get_attr("texture").isNull());EXPECT_TRUE(m.get_attr("normal-texture").isNull());}
+    for(auto& m:materials) if(!strcmp(m.get_attr("id").cstring(),material)) {found=true;EXPECT_STREQ(m.get_attr("type").cstring(),"basic");EXPECT_FALSE(m.get_attr("texture").isNull());EXPECT_TRUE(m.get_attr("normal-texture").isNull());EXPECT_EQ(m.get_attr("gltf-material").asInt(),0);}
     EXPECT_TRUE(found);
     StrBuf* bytes=strbuf_new();const char* error=nullptr;EXPECT_FALSE(format_gltf_bytes(source->root,false,bytes,&error));ASSERT_NE(error,nullptr);EXPECT_NE(strstr(error,"styling"),nullptr);strbuf_free(bytes);
     Input* file=load_scene_asset("test/scene3d/assets/fidelity/drawables.gltf","text");ASSERT_NE(file,nullptr);
     const ModelMutation cases[]={{"\"mode\": 0","\"mode\": 2"},{"\"count\": 4","\"count\": 3"},{"\"TEXCOORD_0\": 2","\"TEXCOORD_2\": 2"}};
     invalid_mutations(file->root.get_string()->chars,cases);
+}
+
+TEST_F(ModelInputTest, MToonProjectsShadingAndTakesPrecedenceOverUnlitFallback) {
+    const char* source = R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+        "buffers":[{"byteLength":60,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/"}],
+        "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}],
+        "images":[{"uri":"data:image/png;base64,AAAA"}],"textures":[{"source":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"material":0}]}],
+        "extensionsUsed":["KHR_materials_unlit","VRMC_materials_mtoon"],"materials":[{"extensions":{
+        "KHR_materials_unlit":{},"VRMC_materials_mtoon":{"specVersion":"1.0","shadeColorFactor":[1,0,0],
+        "shadingShiftFactor":0.2,"shadingToonyFactor":0.7,"shadeMultiplyTexture":{"index":0},
+        "shadingShiftTexture":{"index":0,"scale":0.5}}}}]})";
+    Input* input=parse(source,"scene3d-asset","mtoon.gltf");ASSERT_NE(input,nullptr);ASSERT_FALSE(input->parse_failed)<<input->parse_error_message;
+    lam::ArrayList<ElementReader> materials;model_elements(ElementReader(input->root),"material",&materials);
+    ASSERT_GE(materials.size(),1u);ElementReader material=materials[0];
+    EXPECT_STREQ(material.get_attr("type").cstring(),"standard");EXPECT_TRUE(material.get_attr("mtoon").asBool());
+    EXPECT_STREQ(material.get_attr("mtoon-shade").cstring(),"#ff0000");
+    EXPECT_DOUBLE_EQ(material.get_attr("mtoon-shift").asFloat(),.2);
+    EXPECT_DOUBLE_EQ(material.get_attr("mtoon-toony").asFloat(),.7);
+    EXPECT_FALSE(material.get_attr("mtoon-shade-texture").isNull());
+    EXPECT_FALSE(material.get_attr("mtoon-shift-texture").isNull());
+    EXPECT_DOUBLE_EQ(material.get_attr("mtoon-shift-scale").asFloat(),.5);
+    StrBuf* output=strbuf_new();const char* error=nullptr;
+    EXPECT_FALSE(format_gltf_bytes(input->root,true,output,&error));ASSERT_NE(error,nullptr);
+    EXPECT_NE(strstr(error,"MToon"),nullptr);strbuf_free(output);
+    const ModelMutation cases[]={{"\"specVersion\":\"1.0\"","\"specVersion\":\"2.0\""},
+        {"\"shadingToonyFactor\":0.7","\"shadingToonyFactor\":1.1"},
+        {"\"shadeColorFactor\":[1,0,0]","\"shadeColorFactor\":[1,0]"}};
+    invalid_mutations(source,cases);
 }

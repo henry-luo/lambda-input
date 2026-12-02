@@ -8,6 +8,20 @@
 #include "../core/mark_reader.hpp"
 #include "format-utils.h"
 
+// Enumerate virtual maps once for formatters and their preflight validation.
+template<class Visitor>
+static bool format_vmap_each(VMap* map, Visitor visit) {
+    if (!map || !map->vtable || !map->vtable->count || !map->vtable->key_at || !map->vtable->value_at) return false;
+    int64_t count = map->vtable->count(map->data);
+    if (count < 0) return false;
+    for (int64_t i = 0; i < count; i++) {
+        Item key = map->vtable->key_at(map->data, i);
+        Item value = map->vtable->value_at(map->data, i);
+        if (!visit(key, value)) return false;
+    }
+    return true;
+}
+
 class FormatItemHandlersDefault {
 public:
     virtual ~FormatItemHandlersDefault() = default;

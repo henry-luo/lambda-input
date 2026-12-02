@@ -3,12 +3,14 @@
 #include "input-context.hpp"
 #include "../core/mark_reader.hpp"
 #include "lib/arraylist.hpp"
+#include "lib/scene3d_animation.h"
 #include <math.h>
 
 namespace lambda {
 static constexpr size_t SCENE_ASSET_BUFFER_LIMIT = 64 * 1024 * 1024;
+static constexpr size_t SCENE_GLB_FILE_LIMIT = SCENE_ASSET_BUFFER_LIMIT + 8 * 1024 * 1024;
 // bones per skeleton, the native skinning palette's capacity (radiant/scene3d/scene3d.cpp)
-static constexpr unsigned SCENE_ASSET_BONE_LIMIT = 256;
+static constexpr unsigned SCENE_ASSET_BONE_LIMIT = SCENE3D_SKIN_BONE_LIMIT;
 enum class SceneAssetPresentation { Full, Thumbnail, Snapshot };
 // D5.1.3: imported values belong to the destination Input, including decoded buffers.
 struct SceneAsset {

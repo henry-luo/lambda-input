@@ -1,5 +1,7 @@
 #include "input-scene3d.hpp"
 #include "input-parsers.h"
+#include "input-parse-options.h"
+#include "../io/resource_policy.h"
 #include "lib/base64.h"
 #include "lib/mime-detect.h"
 #include "lib/image.h"
@@ -28,7 +30,17 @@ Input* SceneAsset::dependency(const char* source, const char* type, Url* base) {
         if (!data) { fail("invalid data URI"); return nullptr; }
         result = input_from_source_n((const char*)data, length, nullptr,
             ctx.builder.createString(type), nullptr); mem_free(data);
-    } else result = input_from_url(ctx.builder.createString(resolved), ctx.builder.createString(type), nullptr, nullptr);
+    } else {
+        // Nested resources retain the caller's authority instead of falling back to ambient reads.
+        InputParseOptions options = {};
+        if (ctx.input()->parse_options) options.io = ctx.input()->parse_options->io;
+        // The IO client has no network capability; do not fetch around a guarded caller.
+        if (options.io && !input_resource_policy_admits(INPUT_RESOURCE_LOCAL_ONLY, resolved)) {
+            fail("network authority is unavailable for model dependencies"); return nullptr;
+        }
+        result = input_from_url_with_options(ctx.builder.createString(resolved), ctx.builder.createString(type),
+            nullptr, nullptr, &options);
+    }
     if (!result || result->parse_failed) { fail("dependency could not be loaded"); return nullptr; }
     return result;
 }
@@ -544,8 +556,7 @@ bool input_scene3d_glb_preview(Input* input, const char* path, bool animate) {
     char* data = nullptr;
     size_t length = 0;
     // the BIN buffer has its own 64 MiB quota. Allow room for the GLB JSON chunk.
-    constexpr size_t glb_limit = SCENE_ASSET_BUFFER_LIMIT + 8 * 1024 * 1024;
-    if (!file_read_all_limit(path, MEM_CAT_INPUT_OTHER, glb_limit, &data, &length)) {
+    if (!file_read_all_limit(path, MEM_CAT_INPUT_OTHER, SCENE_GLB_FILE_LIMIT, &data, &length)) {
         log_error("GLB preview: could not read %s within the model size limit", path);
         return false;
     }

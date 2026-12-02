@@ -4,9 +4,10 @@
 enum Scene3dMapSlot {
     SCENE_MAP_BASE, SCENE_MAP_METAL_ROUGH, SCENE_MAP_NORMAL, SCENE_MAP_OCCLUSION, SCENE_MAP_EMISSIVE,
     SCENE_MAP_CLEARCOAT, SCENE_MAP_CLEARCOAT_ROUGHNESS, SCENE_MAP_CLEARCOAT_NORMAL,
-    SCENE_MAP_SHEEN_COLOR, SCENE_MAP_SHEEN_ROUGHNESS, SCENE_MAP_TRANSMISSION, SCENE_MAP_THICKNESS, SCENE_MAP_COUNT
+    SCENE_MAP_SHEEN_COLOR, SCENE_MAP_SHEEN_ROUGHNESS, SCENE_MAP_TRANSMISSION, SCENE_MAP_THICKNESS,
+    SCENE_MAP_MTOON_SHADE, SCENE_MAP_MTOON_SHIFT, SCENE_MAP_COUNT
 };
-enum Scene3dMapOwner { SCENE_MAP_PBR, SCENE_MAP_ROOT, SCENE_MAP_COAT, SCENE_MAP_SHEEN, SCENE_MAP_TRANSMIT, SCENE_MAP_VOLUME, SCENE_MAP_IOR };
+enum Scene3dMapOwner { SCENE_MAP_PBR, SCENE_MAP_ROOT, SCENE_MAP_COAT, SCENE_MAP_SHEEN, SCENE_MAP_TRANSMIT, SCENE_MAP_VOLUME, SCENE_MAP_IOR, SCENE_MAP_TOON };
 struct Scene3dExtensionSpec { Scene3dMapOwner owner; const char* name; };
 static const Scene3dExtensionSpec scene3d_extension_specs[]={
     {SCENE_MAP_COAT,"KHR_materials_clearcoat"},{SCENE_MAP_SHEEN,"KHR_materials_sheen"},
@@ -30,7 +31,9 @@ static const Scene3dMapSpec scene3d_map_specs[SCENE_MAP_COUNT]={
     {"sheen-color-texture","sheenColorTexture","sheen_color_map",SCENE_MAP_SHEEN,true},
     {"sheen-roughness-texture","sheenRoughnessTexture","sheen_roughness_map",SCENE_MAP_SHEEN,false},
     {"transmission-texture","transmissionTexture","transmission_map",SCENE_MAP_TRANSMIT,false},
-    {"thickness-texture","thicknessTexture","thickness_map",SCENE_MAP_VOLUME,false}
+    {"thickness-texture","thicknessTexture","thickness_map",SCENE_MAP_VOLUME,false},
+    {"mtoon-shade-texture","shadeMultiplyTexture","mtoon_shade_map",SCENE_MAP_TOON,true},
+    {"mtoon-shift-texture","shadingShiftTexture","mtoon_shift_map",SCENE_MAP_TOON,false}
 };
 
 enum Scene3dPhysicalValue {

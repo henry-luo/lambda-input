@@ -40,7 +40,7 @@ TEST(PhysicsSceneCompile, IndexesLargeScenesAndRejectsDuplicateIds) {
         snprintf(names[i], sizeof(names[i]), "visual-%zu", i);
         nodes[i].tag = "mesh"; nodes[i].id = names[i];
     }
-    PhysicsSceneFixtureNode root = {"scene3d", nullptr, nullptr, nullptr, nullptr, nodes, count};
+    PhysicsSceneFixtureNode root = {"scene", nullptr, nullptr, nullptr, nullptr, nodes, count};
     PhysicsScene scene;
     ASSERT_TRUE(physics_scene_compile(&scene, physics_fixture_source(), &root)) << scene.diagnostic;
     ASSERT_EQ(scene.ids.size(), count);
@@ -57,7 +57,7 @@ TEST(PhysicsSceneCompile, ResolvesForwardReferencesAndRejectsUnknownBodies) {
         {"rigid-body", "first", "fixed", nullptr, nullptr, nullptr, 0},
         {"rigid-body", "second", "dynamic", nullptr, nullptr, nullptr, 0},
     };
-    PhysicsSceneFixtureNode root = {"scene3d", nullptr, nullptr, nullptr, nullptr, nodes, 4};
+    PhysicsSceneFixtureNode root = {"scene", nullptr, nullptr, nullptr, nullptr, nodes, 4};
     PhysicsScene scene;
     ASSERT_TRUE(physics_scene_compile(&scene, physics_fixture_source(), &root)) << scene.diagnostic;
     ASSERT_EQ(scene.joints.size(), 1u);
@@ -75,7 +75,7 @@ TEST(PhysicsSceneCompile, AcceptsStructuredDomCollisionGroups) {
         {"physics", nullptr, nullptr, nullptr, nullptr, nullptr, 0},
         {"rigid-body", "body", "fixed", nullptr, nullptr, &collider, 1},
     };
-    PhysicsSceneFixtureNode root = {"scene3d", nullptr, nullptr, nullptr, nullptr, nodes, 2};
+    PhysicsSceneFixtureNode root = {"scene", nullptr, nullptr, nullptr, nullptr, nodes, 2};
     PhysicsScene scene;
     ASSERT_TRUE(physics_scene_compile(&scene, physics_fixture_source(), &root)) << scene.diagnostic;
     ASSERT_EQ(scene.colliders.size(), 1u);
@@ -93,7 +93,7 @@ TEST(PhysicsSceneCompile, AcceptsStructuredDomPhysicsMetadata) {
         {"group", "visual", nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr,
             "{\"id\":\"body\",\"type\":\"fixed\",\"colliders\":[{\"id\":\"shape\",\"shape\":\"box\",\"groups\":{\"membership\":3,\"filter\":7}}]}"},
     };
-    PhysicsSceneFixtureNode root = {"scene3d", nullptr, nullptr, nullptr, nullptr, nodes, 2};
+    PhysicsSceneFixtureNode root = {"scene", nullptr, nullptr, nullptr, nullptr, nodes, 2};
     PhysicsScene scene;
     ASSERT_TRUE(physics_scene_compile(&scene, physics_fixture_source(), &root)) << scene.diagnostic;
     ASSERT_EQ(scene.colliders.size(), 1u);

@@ -70,8 +70,8 @@ TEST_F(CssStyleNodeTest, ScopeProximityFollowsSpecificityAndPrecedesSourceOrder)
     CssDeclaration near = {}, far = {}, unscoped = {};
     near.origin = far.origin = unscoped.origin = CSS_ORIGIN_AUTHOR;
     near.specificity = far.specificity = unscoped.specificity = create_specificity(0, 0, 1);
-    near.scope_proximity = 2;
-    far.scope_proximity = 4;
+    near.scope.proximity = 2;
+    far.scope.proximity = 4;
     near.source_order = 1;
     far.source_order = unscoped.source_order = 100;
     EXPECT_GT(css_declaration_cascade_compare(&near, &far), 0);
@@ -81,7 +81,7 @@ TEST_F(CssStyleNodeTest, ScopeProximityFollowsSpecificityAndPrecedesSourceOrder)
     far.specificity.ids = 0;
     near.important = far.important = true;
     EXPECT_GT(css_declaration_cascade_compare(&near, &far), 0);
-    far.scope_proximity = near.scope_proximity;
+    far.scope.proximity = near.scope.proximity;
     EXPECT_GT(css_declaration_cascade_compare(&far, &near), 0);
 }
 
