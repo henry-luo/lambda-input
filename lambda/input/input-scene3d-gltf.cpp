@@ -589,7 +589,10 @@ struct Gltf {
         } else return fail("only TRIANGLES, TRIANGLE_STRIP and TRIANGLE_FAN primitives are supported");
         if(triangles.empty()||triangles.size()>8388608) return fail("triangle index quota exceeded");
         auto targets=asset_field(primitive,"targets");size_t target_count=asset_count(targets);
-        if(target_count>2) return fail("more than two morph targets are not supported");
+        if(target_count>SCENE3D_ANIMATION_COMPONENT_LIMIT ||
+            (target_count && (vertices>SCENE3D_MORPH_COMPONENT_LIMIT/3 ||
+                target_count>SCENE3D_MORPH_COMPONENT_LIMIT/(vertices*3))))
+            return fail("morph target component budget exceeded");
         bool flat=si<0&&!target_count&&!columns[1].name;
         if(flat) {
             // glTF 2.0 §3.7.2.1 requires flat normals when NORMAL is absent.
@@ -615,9 +618,11 @@ struct Gltf {
             lam::ArrayList<double> morph,normals;
             for(size_t t=0;t<target_count;t++) for(unsigned k=0;k<2;k++) {
                 auto target=asset_at(targets,t);lam::ArrayList<double> data;
+                if(!asset_field(target,"TANGENT").isNull()) return fail("morph tangent targets are not supported");
                 if(!asset_field(target,k?"NORMAL":"POSITION").isNull()) {if(!components(target,k?"NORMAL":"POSITION",3,data,true)||data.size()!=vertices*3) return fail("invalid morph target");}
-                else for(size_t i=0;i<vertices*3;i++) data.append(0);
-                auto& destination=k?normals:morph;for(double value:data) destination.append(value);
+                else for(size_t i=0;i<vertices*3;i++) if(!data.append(0)) return fail("morph target allocation failed");
+                auto& destination=k?normals:morph;for(double value:data)
+                    if(!destination.append(value)) return fail("morph target allocation failed");
             }
             a.attr(geometry,"morph-positions",a.floats(morph.data(),morph.size()));a.attr(geometry,"morph-normals",a.floats(normals.data(),normals.size()));
             auto weights=asset_field(node,"weights");if(weights.isNull()) weights=asset_field(mesh,"weights");
@@ -725,7 +730,9 @@ struct Gltf {
                 unsigned count=rotation?4:3;
                 if(weights) {
                     int mi=integer(object("nodes",node),"mesh");auto primitives=asset_field(object("meshes",mi),"primitives");
-                    count=asset_count(asset_field(asset_at(primitives,0),"targets"));if(!count||count>2||oc!=1) return fail("weights channel lacks matching morph targets");
+                    count=asset_count(asset_field(asset_at(primitives,0),"targets"));
+                    if(!count||count>SCENE3D_ANIMATION_COMPONENT_LIMIT||oc!=1) return fail("weights channel lacks matching morph targets");
+                    if(output.size()>1048576) return fail("morph animation component budget exceeded");
                     for(size_t p=0;p<asset_count(primitives);p++) {
                         if(asset_count(asset_field(asset_at(primitives,p),"targets"))!=count) return fail("primitive morph target counts differ");
                     }

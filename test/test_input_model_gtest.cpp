@@ -458,6 +458,16 @@ TEST_F(ModelInputTest, SceneAssetRejectsUnsignedQuantizedMorphDisplacements) {
     EXPECT_NE(strstr(input->parse_error_message,"invalid morph target"),nullptr);
 }
 
+TEST_F(ModelInputTest, SceneAssetRejectsMorphTangentsInsteadOfDiscardingThem) {
+    StrBuf* source=quantized_test_model();
+    ASSERT_NE(strstr(source->str,"\"targets\":[{\"POSITION\":0,\"NORMAL\":1}]"),nullptr);
+    ASSERT_TRUE(strbuf_replace_all(source,"\"targets\":[{\"POSITION\":0,\"NORMAL\":1}]",
+        "\"targets\":[{\"POSITION\":0,\"NORMAL\":1,\"TANGENT\":0}]"));
+    Input* input=parse(source->str,"scene3d-asset","morph-tangent.gltf");strbuf_free(source);
+    ASSERT_NE(input,nullptr);ASSERT_TRUE(input->parse_failed);
+    EXPECT_NE(strstr(input->parse_error_message,"morph tangent"),nullptr);
+}
+
 TEST_F(ModelInputTest, SceneAssetGlbOwnsBinaryGeometryAndPreservesUvOrientation) {
     StrBuf* glb=glb_test_model(3);
     Input* input=parse(glb->str,"scene3d-asset","model.glb",glb->length);
@@ -1553,6 +1563,17 @@ TEST_F(ModelInputTest, GltfExportPreservesMultipleMorphTargetsAndWeightTracks) {
     Item scene=b.element("scene").child(mesh).child(b.element("animation-clip").child(track).final()).final();
     StrBuf* output=strbuf_new();const char* error=nullptr;
     ASSERT_TRUE(format_gltf_bytes(scene,true,output,&error)) << (error?error:"");
+    Input* projected=parse(output->str,"scene3d-asset","many-morphs.glb",output->length);
+    ASSERT_NE(projected,nullptr);ASSERT_FALSE(projected->parse_failed)<<projected->parse_error_message;
+    lam::ArrayList<ElementReader> projected_meshes,projected_geometry,projected_clips;
+    model_elements(ElementReader(projected->root),"mesh",&projected_meshes);
+    model_elements(ElementReader(projected->root),"geometry",&projected_geometry);
+    model_elements(ElementReader(projected->root),"animation-clip",&projected_clips);
+    ASSERT_EQ(projected_meshes.size(),1u);ASSERT_EQ(projected_geometry.size(),1u);ASSERT_EQ(projected_clips.size(),1u);
+    EXPECT_EQ(projected_meshes[0].get_attr("morph-weights").asArray().length(),3);
+    EXPECT_DOUBLE_EQ(projected_geometry[0].get_attr("morph-positions").asArray().get(23).asFloat(),3);
+    ASSERT_EQ(projected_clips[0].childCount(),1);
+    EXPECT_DOUBLE_EQ(projected_clips[0].childAt(0).asElement().get_attr("values").asArray().get(5).asFloat(),.25);
     Input* parsed=parse(output->str,"glb-document","many-morphs.glb",output->length);strbuf_free(output);
     ASSERT_NE(parsed,nullptr);ASSERT_FALSE(parsed->parse_failed)<<parsed->parse_error_message;
     MapReader json=ElementReader(parsed->root).get_attr("json").asMap();
@@ -1579,6 +1600,14 @@ TEST_F(ModelInputTest, GltfExportAcceptsAvatarSizedMorphSets) {
     Item mesh=b.element("mesh").attr("morph-weights",model_numbers(b,weights,57)).child(geometry).child(material).final();
     StrBuf* output=strbuf_new();const char* error=nullptr;
     ASSERT_TRUE(format_gltf_bytes(b.element("scene").child(other).child(mesh).final(),true,output,&error)) << (error?error:"");
+    Input* projected=parse(output->str,"scene3d-asset","avatar-morphs.glb",output->length);
+    ASSERT_NE(projected,nullptr);ASSERT_FALSE(projected->parse_failed)<<projected->parse_error_message;
+    lam::ArrayList<ElementReader> projected_meshes,projected_geometry;
+    model_elements(ElementReader(projected->root),"mesh",&projected_meshes);
+    model_elements(ElementReader(projected->root),"geometry",&projected_geometry);
+    ASSERT_EQ(projected_meshes.size(),2u);ASSERT_EQ(projected_geometry.size(),2u);
+    EXPECT_EQ(projected_meshes[1].get_attr("morph-weights").asArray().length(),57);
+    EXPECT_NEAR(projected_geometry[1].get_attr("morph-positions").asArray().get(56*9+2).asFloat(),56.0/57,1e-6);
     Input* parsed=parse(output->str,"glb-document","avatar-morphs.glb",output->length);strbuf_free(output);
     ASSERT_NE(parsed,nullptr);ASSERT_FALSE(parsed->parse_failed)<<parsed->parse_error_message;
     MapReader json=ElementReader(parsed->root).get_attr("json").asMap();
