@@ -50,10 +50,7 @@ static void format_vmap_with_indent(JsonContext& ctx, const ItemReader& item, in
     StringBuf* numeric_key = stringbuf_new(ctx.pool());
     ctx.write_char('{');
     bool first = true;
-    int64_t count = map->vtable->count(map->data);
-    for (int64_t index = 0; index < count; index++) {
-        Item key = map->vtable->key_at(map->data, index);
-        Item value = map->vtable->value_at(map->data, index);
+    format_vmap_each(map, [&](Item key, Item value) {
         const char* name;
         size_t key_length;
         if (is_text_type_id(get_type_id(key))) {
@@ -66,7 +63,8 @@ static void format_vmap_with_indent(JsonContext& ctx, const ItemReader& item, in
             key_length = numeric_key->str->len;
         }
         if (name) format_map_property(ctx, name, ItemReader(value.to_const()), indent, &first, key_length);
-    }
+        return true;
+    });
     if (!first) ctx.line(indent);
     ctx.write_char('}');
 }

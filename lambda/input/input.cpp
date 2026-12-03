@@ -2586,6 +2586,8 @@ extern "C" Input* input_from_source_n_with_deferred_tex(const char* source,
         }
         else if (strcmp(effective_type, "scene3d-asset") == 0)
             input_scene3d_asset(input, source, source_len, flavor ? flavor->chars : nullptr);
+        else if (strcmp(effective_type, "glb-document") == 0)
+            input_glb_document(input, source, source_len);
         else if (strcmp(effective_type, "character") == 0)
             input_character(input, source, source_len, flavor ? flavor->chars : nullptr);
         else if (strcmp(effective_type, "fbx") == 0) input_fbx(input, source, source_len);

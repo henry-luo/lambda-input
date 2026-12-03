@@ -1869,6 +1869,15 @@ CssSelectorGroup* css_parse_selector_group_from_tokens(const CssToken* tokens, i
 static bool css_selector_contains_generic_pseudo(const CssSelector* selector);
 static bool css_scope_selector_has_pseudo_element(const CssSelector* selector);
 
+// Preserve the authored token span for selectorText and formatter round trips.
+static char* css_selector_function_source(const CssSelectorFunction* function,
+        const CssToken* tokens, Pool* pool) {
+    if (function->argument_start >= function->argument_end) return NULL;
+    const char* start = tokens[function->argument_start].start;
+    const CssToken* last = &tokens[function->argument_end - 1];
+    return pool_dup_n(pool, start, (size_t)(last->start + last->length - start));
+}
+
 // validate token boundaries before decoding; whitespace cannot join two identifiers.
 static bool css_parse_linguistic_arguments(CssSimpleSelector* selector,
         const CssSelectorFunction* function, const CssToken* tokens, Pool* pool) {
@@ -1902,12 +1911,8 @@ static bool css_parse_linguistic_arguments(CssSimpleSelector* selector,
     selector->language_ranges = ranges;
     selector->language_range_count = count;
     // selectorText retains quotes and escapes; decoded strings are only for matching.
-    const char* start = tokens[function->argument_start].start;
-    const CssToken* last = &tokens[function->argument_end - 1];
-    size_t length = (size_t)(last->start + last->length - start);
-    char* raw = (char*)pool_calloc(pool, length + 1);
+    char* raw = css_selector_function_source(function, tokens, pool);
     if (!raw) return false;
-    memcpy(raw, start, length);
     selector->argument = raw;
     return true;
 }
@@ -2008,10 +2013,8 @@ static bool css_apply_functional_pseudo(CssSimpleSelector* selector,
             selector->function_selectors = sub_group->selectors;
             selector->function_selector_count = sub_group->selector_count;
             // keep the separation around `of` for selectorText serialization.
-            const char* raw_start = tokens[function->argument_start].start;
-            const CssToken* last = &tokens[function->argument_end - 1];
-            const char* raw_end = last->start + last->length;
-            selector->argument = pool_dup_n(pool, raw_start, (size_t)(raw_end - raw_start));
+            selector->argument = css_selector_function_source(function, tokens, pool);
+            if (!selector->argument) return false;
         }
     } else if (selector->type == CSS_SELECTOR_PSEUDO_NOT ||
                selector->type == CSS_SELECTOR_PSEUDO_IS ||
@@ -2040,6 +2043,11 @@ static bool css_apply_functional_pseudo(CssSimpleSelector* selector,
         if (sub_group->selector_count > 0) {
             selector->function_selectors = sub_group->selectors;
             selector->function_selector_count = sub_group->selector_count;
+        }
+        // Decoded token values lose string quotes and descendant whitespace.
+        if (function->argument_start < function->argument_end) {
+            selector->argument = css_selector_function_source(function, tokens, pool);
+            if (!selector->argument) return false;
         }
     }
 

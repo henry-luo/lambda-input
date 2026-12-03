@@ -24,6 +24,8 @@ bool input_parse_model(Input* input, const char* source, size_t length, const ch
 // binary-capable STL and PLY meshes; false when type names neither
 bool input_parse_mesh(Input* input, const char* source, size_t length, const char* type);
 void input_scene3d_asset(Input* input, const char* source, size_t length, const char* flavor);
+// retains a GLB's JSON and binary chunks as Input-owned values.
+void input_glb_document(Input* input, const char* source, size_t length);
 bool input_scene3d_glb_preview(Input* input, const char* path, bool animate);
 // FBX 7.x, binary or ASCII, as one raw <fbx> record tree (Lambda_Pkg_Motion.md §4)
 void input_fbx(Input* input, const char* source, size_t length);

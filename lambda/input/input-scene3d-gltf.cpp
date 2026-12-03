@@ -5,12 +5,13 @@
 #include "lib/scene3d_material.h"
 #include "lib/scene3d_drawable.h"
 #include "lib/scene3d_animation.h"
+#include <float.h>
 
 namespace lambda {
 namespace {
 struct GltfBuffer { const uint8_t* data; size_t length; };
 // one textureInfo owns its affine UV matrix independently of the other maps
-struct GltfUvTransform { bool present=false; double m[6]={1,0,0,0,1,0}; };
+struct GltfUvTransform { bool present=false; double m[6]={1,0,0,0,1,0}; double offset[2]={0,0}; double scale[2]={1,1}; double rotation=0; };
 struct GltfSkin {
     Item value;
     unsigned count = 0;
@@ -240,7 +241,12 @@ struct Gltf {
         if (get_type_id(texture_id) == LMD_TYPE_NULL) return false;
         a.attr(material,key,texture_id);uv_mask|=1u<<set;
         a.attr(texture_node,"uv-set",a.number(set));
-        if(own.present) {mesh_uv_flip_origin(own.m);a.attr(texture_node,"uv-transform",a.array(own.m,6));}
+        if(own.present) {
+            // Retain the authored factors for VRM expression deltas, including zero scales.
+            a.attr(texture_node,"gltf-uv-offset",a.array(own.offset,2));a.attr(texture_node,"gltf-uv-scale",a.array(own.scale,2));
+            a.attr(texture_node,"gltf-uv-rotation",a.number(own.rotation));
+            mesh_uv_flip_origin(own.m);a.attr(texture_node,"uv-transform",a.array(own.m,6));
+        }
         a.attr(texture_node,"wrap-s",a.number(wrap_s));a.attr(texture_node,"wrap-t",a.number(wrap_t));
         a.attr(texture_node,"min-filter",a.number(min_filter));a.attr(texture_node,"mag-filter",a.number(mag_filter));
         return true;
@@ -276,7 +282,7 @@ struct Gltf {
             a.attr(material,spec.attribute,asset_color(a,rgb));
             if(spec.factor>=0) a.attr(material,scene3d_physical_specs[spec.factor].attribute,a.number(1));
         }
-        for(unsigned slot=SCENE_MAP_CLEARCOAT;slot<SCENE_MAP_COUNT;slot++) {
+        for(unsigned slot=SCENE_MAP_CLEARCOAT;slot<SCENE_MAP_MTOON_SHADE;slot++) {
             const auto& spec=scene3d_map_specs[slot];auto info=asset_field(owners[spec.owner-SCENE_MAP_COAT],spec.gltf);
             if(info.isNull()) continue;
             if(!texture_ref(info,material,spec.attribute,used_uvs)) return false;
@@ -290,10 +296,42 @@ struct Gltf {
         for(size_t i=0;i<asset_count(field("materials"));i++) {
             auto m=object("materials",i),pbr=asset_field(m,"pbrMetallicRoughness");
             auto extensions=asset_field(m,"extensions");
-            bool unlit=!asset_field(extensions,"KHR_materials_unlit").isNull(),physical=false;
-            for(const auto& spec:scene3d_extension_specs) physical|=!unlit&&!asset_field(extensions,spec.name).isNull();
+            auto mtoon=asset_field(extensions,"VRMC_materials_mtoon");
+            bool toon=!mtoon.isNull();
+            if(toon&&(!mtoon.isMap()||!asset_is(asset_field(mtoon,"specVersion").cstring(),"1.0"))) return fail("invalid MToon extension");
+            // MToon takes precedence over its optional KHR_materials_unlit fallback.
+            bool unlit=!toon&&!asset_field(extensions,"KHR_materials_unlit").isNull(),physical=false;
+            for(const auto& spec:scene3d_extension_specs) physical|=!toon&&!unlit&&!asset_field(extensions,spec.name).isNull();
             // glTF metallic-roughness is the native standard material; unlit is basic
             Item material=a.material("#ffffff",unlit?"basic":physical?"physical":"standard");
+            if(toon) {
+                for(const auto& spec:scene3d_mtoon_colors) {
+                    double rgb[4]={spec.gltf_fallback,spec.gltf_fallback,spec.gltf_fallback,1};
+                    auto color=asset_field(mtoon,spec.gltf);
+                    if(!color.isNull()) {
+                        if(asset_count(color)!=3) return fail("invalid MToon color");
+                        for(unsigned c=0;c<3;c++) {rgb[c]=asset_component(color,c);if(!isfinite(rgb[c])||rgb[c]<0||rgb[c]>1) return fail("invalid MToon color");}
+                    }
+                    a.attr(material,spec.attribute,asset_color(a,rgb));
+                }
+                for(const auto& spec:scene3d_mtoon_specs) if(spec.gltf) {
+                    double value;double low=spec.range==SCENE_FINITE?-FLT_MAX:0;
+                    double high=spec.range==SCENE_UNIT?1:FLT_MAX;
+                    if(!factor(mtoon,spec.gltf,spec.fallback,low,high,&value)) return false;
+                    a.attr(material,spec.attribute,a.number(value));
+                }
+                a.attr(material,"mtoon",a.ctx.builder.createBool(true));
+                auto outline_value=asset_field(mtoon,"outlineWidthMode");
+                if(!outline_value.isNull()&&!outline_value.isString()) return fail("invalid MToon outline mode");
+                const char* outline=outline_value.cstring();
+                if(outline&&!asset_is(outline,"none")&&!asset_is(outline,"worldCoordinates")&&!asset_is(outline,"screenCoordinates"))
+                    return fail("invalid MToon outline mode");
+                a.attr(material,"mtoon-outline-mode",a.symbol(asset_is(outline,"worldCoordinates")?"world":
+                    asset_is(outline,"screenCoordinates")?"screen":"none"));
+                a.ctx.addWarning("scene3d asset: MToon outline coverage is partial; preview omits UV animation and full indirect lighting; default linear blending differs from display-space previews");
+            }
+            // source identity binds VRM expressions even when materials share names.
+            a.attr(material,"gltf-material",a.ctx.builder.createInt(i));
             if(asset_field(m,"name").isString()) a.attr(material,"name",a.text(asset_field(m,"name").cstring()));
             auto color=asset_field(pbr,"baseColorFactor");
             double rgba[4]={1,1,1,1};if(!color.isNull()) {
@@ -303,6 +341,17 @@ struct Gltf {
             a.attr(material,"color",asset_color(a,rgba));
             const char* alpha=asset_field(m,"alphaMode").cstring();
             if(alpha&&!asset_is(alpha,"OPAQUE")&&!asset_is(alpha,"BLEND")&&!asset_is(alpha,"MASK")) return fail("invalid alphaMode");
+            if(toon) {
+                auto zwrite=asset_field(mtoon,"transparentWithZWrite");
+                if(!zwrite.isNull()&&!zwrite.isBool()) return fail("invalid MToon depth-write flag");
+                bool depth_write=!zwrite.isNull()&&zwrite.asBool();
+                double queue;
+                if(!factor(mtoon,"renderQueueOffsetNumber",0,-9,9,&queue)||floor(queue)!=queue||
+                    !scene3d_mtoon_queue_valid((int)queue,asset_is(alpha,"BLEND"),depth_write))
+                    return fail("invalid MToon render queue");
+                a.attr(material,"mtoon-zwrite",a.ctx.builder.createBool(depth_write));
+                a.attr(material,"mtoon-queue",a.number(queue));
+            }
             a.attr(material,"alpha-mode",a.symbol(asset_is(alpha,"BLEND")?"blend":asset_is(alpha,"MASK")?"mask":"opaque"));
             a.attr(material,"opacity",a.number(asset_is(alpha,"BLEND")||asset_is(alpha,"MASK")?rgba[3]:1));
             if(asset_is(alpha,"MASK")) {
@@ -316,6 +365,19 @@ struct Gltf {
             auto base=asset_field(pbr,"baseColorTexture");
             if(!base.isNull()&&!texture_ref(base,material,"texture",used_uvs)) return false;
             base_uv_masks.append(used_uvs);
+            if(toon) {
+                for(unsigned slot=SCENE_MAP_MTOON_SHADE;slot<SCENE_MAP_COUNT;slot++) {
+                    const auto& spec=scene3d_map_specs[slot];auto info=asset_field(mtoon,spec.gltf);
+                    if(info.isNull()) continue;
+                    // MatCap coordinates come from the view-space normal, not a mesh UV set.
+                    unsigned generated_uvs=0;
+                    if(!texture_ref(info,material,spec.attribute,slot==SCENE_MAP_MTOON_MATCAP?generated_uvs:used_uvs)) return false;
+                    if(slot==SCENE_MAP_MTOON_SHIFT) {
+                        double scale;if(!factor(info,"scale",1,-FLT_MAX,FLT_MAX,&scale)) return false;
+                        a.attr(material,"mtoon-shift-scale",a.number(scale));
+                    }
+                }
+            }
             if(!unlit) {
                 double metalness,roughness;
                 if(!factor(pbr,"metallicFactor",1,0,1,&metalness)||!factor(pbr,"roughnessFactor",1,0,1,&roughness)) return false;
@@ -342,7 +404,7 @@ struct Gltf {
         if(asset_is(source.get_attr("type").cstring(),"basic")) return drawable_materials[index]=materials[index];
         Item out=a.material("#ffffff","basic");
         // retain coverage and base color without copying unsupported PBR lobes.
-        const char* keys[]={"name","color","texture","opacity","alpha-mode","alpha-cutoff","side","emissive","emissive-intensity"};
+        const char* keys[]={"name","color","texture","opacity","alpha-mode","alpha-cutoff","side","emissive","emissive-intensity","gltf-material"};
         for(const char* key:keys) if(!source.get_attr(key).isNull()) a.attr(out,key,source.get_attr(key).item());
         a.ctx.addWarning("scene3d asset: points/lines use unlit base color and emissive factor; lighting and PBR maps are omitted");
         return drawable_materials[index]=out;
@@ -359,7 +421,8 @@ struct Gltf {
         if(!isfinite(offset[0])||!isfinite(offset[1])||!isfinite(scale[0])||!isfinite(scale[1])||!isfinite(rotation))
             return fail("invalid KHR_texture_transform value");
         double c=cos(rotation),s=sin(rotation);
-        uv={true,{c*scale[0],-s*scale[1],offset[0],s*scale[0],c*scale[1],offset[1]}};return true;
+        uv={true,{c*scale[0],-s*scale[1],offset[0],s*scale[0],c*scale[1],offset[1]},
+            {offset[0],offset[1]},{scale[0],scale[1]},rotation};return true;
     }
     // core emissiveFactor, scaled by KHR_materials_emissive_strength.
     bool emissive(ItemReader m,Item material) {
@@ -419,18 +482,23 @@ struct Gltf {
         }
         return true;
     }
-    bool skin_bones(GltfSkin& skin,unsigned si,int node,Item parent,const lam::ArrayList<unsigned char>& needed,const lam::ArrayList<double>& inverse,const lam::ArrayList<int>& joints) {
+    bool skin_bones(GltfSkin& skin,unsigned si,int node,Item parent,const lam::ArrayList<unsigned char>& needed,
+            const lam::ArrayList<double>& inverse,const lam::ArrayList<int>& joints,bool compact) {
         if(!needed[node]) return true;
-        unsigned index=skin.count;if(index>=SCENE_ASSET_BONE_LIMIT) return fail("skin requires more than 256 bones including joint ancestors");
-        skin.count++;skin.remap[node]=index;
-        Item bone=a.element("bone");a.attr(bone,"id",bone_id(si,node));if(!transform(bone,object("nodes",node))) return false;
-        for(size_t j=0;j<joints.size();j++) if(joints[j]==node) {
+        bool joint=false;for(int candidate:joints) if(candidate==node) {joint=true;break;}
+        bool group=compact&&!joint;
+        if(!group&&skin.count>=SCENE_ASSET_BONE_LIMIT) return fail("skin requires more than 256 bones including joint ancestors");
+        skin.remap[node]=group?-2:(int)skin.count++;
+        Item bone=a.element(group?"bone-group":"bone");a.attr(bone,"id",bone_id(si,node));
+        a.attr(bone,"gltf-node",a.ctx.builder.createInt(node));a.attr(bone,"gltf-skin",a.ctx.builder.createInt(si));
+        if(!transform(bone,object("nodes",node))) return false;
+        for(size_t j=0;!group&&j<joints.size();j++) if(joints[j]==node) {
             double identity[16]={};identity[0]=identity[5]=identity[10]=identity[15]=1;
             a.attr(bone,"inverse-bind-matrix",a.array(inverse.empty()?identity:inverse.data()+j*16,16));break;
         }
         a.append(parent,bone);
         auto children=asset_field(object("nodes",node),"children");
-        for(size_t j=0;j<asset_count(children);j++) if(!skin_bones(skin,si,integer(asset_at(children,j)),bone,needed,inverse,joints)) return false;
+        for(size_t j=0;j<asset_count(children);j++) if(!skin_bones(skin,si,integer(asset_at(children,j)),bone,needed,inverse,joints,compact)) return false;
         return true;
     }
     bool load_skins() {
@@ -448,7 +516,10 @@ struct Gltf {
             }
             lam::ArrayList<double> inverse;int accessor_index=integer(source,"inverseBindMatrices");
             if(accessor_index>=0) {unsigned c;unsigned ct;if(!accessor(accessor_index,inverse,&c,&ct)||c!=16||ct!=5126||inverse.size()!=count*16) return fail("invalid inverse bind matrices");}
-            for(size_t n=0;n<nodes.size();n++) if(parents[n]<0&&!skin_bones(skin,si,n,skin.value,needed,inverse,joints)) return false;
+            unsigned needed_count=0;for(unsigned char item:needed) needed_count+=item!=0;
+            // non-joint ancestors still carry transforms but need no palette slot.
+            bool compact=needed_count>SCENE_ASSET_BONE_LIMIT;
+            for(size_t n=0;n<nodes.size();n++) if(parents[n]<0&&!skin_bones(skin,si,n,skin.value,needed,inverse,joints,compact)) return false;
             a.append(a.root,skin.value);skins.append(static_cast<GltfSkin&&>(skin));
         }
         return true;
@@ -464,6 +535,8 @@ struct Gltf {
         AssetColumn columns[ASSET_COLUMN_COUNT];columns[0].name="positions";columns[0].width=3;
         columns[0].values=static_cast<lam::ArrayList<double>&&>(positions);
         a.attr(out,"id",a.id("mesh",a.serial++));a.attr(geometry,"type",a.symbol("buffer"));
+        a.attr(out,"gltf-node",a.ctx.builder.createInt(node_index));
+        a.attr(out,"gltf-primitive",a.ctx.builder.createInt(primitive_index));
         const char* keys[]={"NORMAL","TEXCOORD_0","COLOR_0","JOINTS_0","WEIGHTS_0","TANGENT","TEXCOORD_1"};
         const char* attrs[]={"normals","uvs","colors","skin-indices","skin-weights","tangents","uvs1"};
         int si=integer(node,"skin");if(si>=0&&(size_t)si>=skins.size()) return fail("skin index out of bounds");
@@ -541,7 +614,10 @@ struct Gltf {
         } else return fail("only TRIANGLES, TRIANGLE_STRIP and TRIANGLE_FAN primitives are supported");
         if(triangles.empty()||triangles.size()>8388608) return fail("triangle index quota exceeded");
         auto targets=asset_field(primitive,"targets");size_t target_count=asset_count(targets);
-        if(target_count>2) return fail("more than two morph targets are not supported");
+        if(target_count>SCENE3D_ANIMATION_COMPONENT_LIMIT ||
+            (target_count && (vertices>SCENE3D_MORPH_COMPONENT_LIMIT/3 ||
+                target_count>SCENE3D_MORPH_COMPONENT_LIMIT/(vertices*3))))
+            return fail("morph target component budget exceeded");
         bool flat=si<0&&!target_count&&!columns[1].name;
         if(flat) {
             // glTF 2.0 §3.7.2.1 requires flat normals when NORMAL is absent.
@@ -565,17 +641,25 @@ struct Gltf {
         asset_geometry_columns(a,geometry,columns);a.attr(geometry,"indices",a.floats(triangles.data(),triangles.size()));
         if(target_count) {
             lam::ArrayList<double> morph,normals;
-            for(size_t t=0;t<target_count;t++) for(unsigned k=0;k<2;k++) {
-                auto target=asset_at(targets,t);lam::ArrayList<double> data;
-                if(!asset_field(target,k?"NORMAL":"POSITION").isNull()) {if(!components(target,k?"NORMAL":"POSITION",3,data,true)||data.size()!=vertices*3) return fail("invalid morph target");}
-                else for(size_t i=0;i<vertices*3;i++) data.append(0);
-                auto& destination=k?normals:morph;for(double value:data) destination.append(value);
+            for(size_t t=0;t<target_count;t++) {
+                auto target=asset_at(targets,t);
+                if(!asset_field(target,"TANGENT").isNull()) return fail("morph tangent targets are not supported");
+                for(unsigned k=0;k<2;k++) {
+                    lam::ArrayList<double> data;
+                    if(!asset_field(target,k?"NORMAL":"POSITION").isNull()) {if(!components(target,k?"NORMAL":"POSITION",3,data,true)||data.size()!=vertices*3) return fail("invalid morph target");}
+                    else for(size_t i=0;i<vertices*3;i++) if(!data.append(0)) return fail("morph target allocation failed");
+                    auto& destination=k?normals:morph;for(double value:data)
+                        if(!destination.append(value)) return fail("morph target allocation failed");
+                }
             }
             a.attr(geometry,"morph-positions",a.floats(morph.data(),morph.size()));a.attr(geometry,"morph-normals",a.floats(normals.data(),normals.size()));
             auto weights=asset_field(node,"weights");if(weights.isNull()) weights=asset_field(mesh,"weights");
             if(!weights.isNull()&&asset_count(weights)!=target_count) return fail("morph weight count mismatch");
-            double values[2]={};for(size_t t=0;t<target_count;t++) values[t]=asset_component(weights,t,0);
-            a.attr(out,"morph-weights",a.array(values,target_count));
+            // Preserve one default for each source target.
+            lam::ArrayList<double> values;
+            for(size_t t=0;t<target_count;t++)
+                if(!values.append(asset_component(weights,t,0))) return fail("morph weight allocation failed");
+            a.attr(out,"morph-weights",a.array(values.data(),values.size()));
         }
         a.attr(out,"material",material);
         // retain a stable address for weights channels on every primitive of a node.
@@ -609,7 +693,8 @@ struct Gltf {
     }
     bool build_node(unsigned index,Item parent,unsigned depth=0) {
         if(index>=nodes.size()||depth>64||visited[index]) return fail("selected scene has duplicate or invalid roots");visited[index]=1;
-        auto node=object("nodes",index);Item out=a.element("group");a.attr(out,"id",node_id(index));if(!transform(out,node)) return false;
+        auto node=object("nodes",index);Item out=a.element("group");a.attr(out,"id",node_id(index));
+        a.attr(out,"gltf-node",a.ctx.builder.createInt(index));if(!transform(out,node)) return false;
         nodes[index]=out;a.append(parent,out);
         int mesh=integer(node,"mesh");if(mesh>=0) {
             if((size_t)mesh>=asset_count(field("meshes"))) return fail("mesh index out of bounds");
@@ -630,10 +715,10 @@ struct Gltf {
         } else for(size_t i=0;i<nodes.size();i++) if(parents[i]<0&&!build_node(i,a.root)) return false;
         return true;
     }
-    bool track(Item clip,Item id,const char* property,const char* kind,const char* interpolation,unsigned count,
+    bool track(Item clip,Item id,const char* property,const char* kind,const char* interpolation,unsigned count,unsigned channel_index,
         const lam::ArrayList<double>& times,const lam::ArrayList<double>& output,bool cubic,unsigned& tracks) {
         if(tracks>=SCENE3D_ANIMATION_TRACK_LIMIT) return fail("expanded animation track quota exceeded");
-        Item track=a.element("keyframe-track");StrBuf* path=strbuf_create(asset_read(id).cstring());strbuf_append_char(path,'.');strbuf_append_str(path,property);
+        Item track=a.element("keyframe-track");a.attr(track,"gltf-channel",a.ctx.builder.createInt(channel_index));StrBuf* path=strbuf_create(asset_read(id).cstring());strbuf_append_char(path,'.');strbuf_append_str(path,property);
         a.attr(track,"path",a.text(path->str));strbuf_free(path);a.attr(track,"type",a.symbol(kind));a.attr(track,"interpolation",a.symbol(interpolation));
         a.attr(track,"times",a.array(times.data(),times.size()));
         if(cubic) {
@@ -652,13 +737,13 @@ struct Gltf {
             auto animation=object("animations",ai),samplers=asset_field(animation,"samplers"),channels=asset_field(animation,"channels");
             // one authored channel may target both a scene node and each skin's bone copy.
             if(asset_count(channels)>SCENE3D_ANIMATION_TRACK_LIMIT) return fail("animation channel quota exceeded");
-            Item clip=a.element("animation-clip");a.attr(clip,"id",a.id("clip",ai));
+            Item clip=a.element("animation-clip");a.attr(clip,"id",a.id("clip",ai));a.attr(clip,"gltf-animation",a.ctx.builder.createInt(ai));
             auto label=asset_field(animation,"name");if(label.isString()) a.attr(clip,"label",a.text(label.cstring()));
             double duration=0;unsigned tracks=0;
             for(size_t ci=0;ci<asset_count(channels);ci++) {
                 auto channel=asset_at(channels,ci),target=asset_field(channel,"target");int node=integer(target,"node"),si=integer(channel,"sampler");
                 if(node<0||(size_t)node>=nodes.size()||si<0||(size_t)si>=asset_count(samplers)) return fail("animation target or sampler index out of bounds");
-                bool bone=false;for(auto& skin:skins) bone|=skin.remap[node]>=0;
+                bool bone=false;for(auto& skin:skins) bone|=skin.remap[node]!=-1;
                 if(!visited[node]&&!bone) continue;
                 const char* path=asset_field(target,"path").cstring();bool weights=asset_is(path,"weights"),rotation=asset_is(path,"rotation");
                 const char* property=weights?"morph-weights":rotation?"quaternion":asset_is(path,"translation")?"position":asset_is(path,"scale")?"scale":nullptr;
@@ -673,7 +758,9 @@ struct Gltf {
                 unsigned count=rotation?4:3;
                 if(weights) {
                     int mi=integer(object("nodes",node),"mesh");auto primitives=asset_field(object("meshes",mi),"primitives");
-                    count=asset_count(asset_field(asset_at(primitives,0),"targets"));if(!count||count>2||oc!=1) return fail("weights channel lacks matching morph targets");
+                    count=asset_count(asset_field(asset_at(primitives,0),"targets"));
+                    if(!count||count>SCENE3D_ANIMATION_COMPONENT_LIMIT||oc!=1) return fail("weights channel lacks matching morph targets");
+                    if(output.size()>SCENE3D_ANIMATION_STREAM_LIMIT) return fail("morph animation component budget exceeded");
                     for(size_t p=0;p<asset_count(primitives);p++) {
                         if(asset_count(asset_field(asset_at(primitives,p),"targets"))!=count) return fail("primitive morph target counts differ");
                     }
@@ -682,10 +769,10 @@ struct Gltf {
                 const char* kind=rotation?"quaternion":"vector";
                 if(weights) {
                     auto primitives=asset_field(object("meshes",integer(object("nodes",node),"mesh")),"primitives");
-                    for(unsigned p=0;p<asset_count(primitives);p++) {char id[80];snprintf(id,sizeof(id),"asset-node-%u-primitive-%u",node,p);if(!track(clip,a.text(id),property,kind,method,count,times,output,cubic,tracks)) return false;}
+                    for(unsigned p=0;p<asset_count(primitives);p++) {char id[80];snprintf(id,sizeof(id),"asset-node-%u-primitive-%u",node,p);if(!track(clip,a.text(id),property,kind,method,count,ci,times,output,cubic,tracks)) return false;}
                 } else {
-                    if(visited[node]&&!track(clip,node_id(node),property,kind,method,count,times,output,cubic,tracks)) return false;
-                    for(unsigned s=0;s<skins.size();s++) if(skins[s].remap[node]>=0&&!track(clip,bone_id(s,node),property,kind,method,count,times,output,cubic,tracks)) return false;
+                    if(visited[node]&&!track(clip,node_id(node),property,kind,method,count,ci,times,output,cubic,tracks)) return false;
+                    for(unsigned s=0;s<skins.size();s++) if(skins[s].remap[node]!=-1&&!track(clip,bone_id(s,node),property,kind,method,count,ci,times,output,cubic,tracks)) return false;
                 }
                 duration=fmax(duration,times.back());
             }
@@ -719,7 +806,8 @@ bool asset_import_gltf(SceneAsset& asset,Item source,const uint8_t* binary,size_
         const char* extension=asset_at(used,i).cstring();
         // an optional meshopt view still has compressed data, which is preferred over its fallback.
         if(asset_is(extension,"EXT_meshopt_compression")) g.meshopt=true;
-        else if(!known(extension)) asset.ctx.addWarning("scene3d asset: optional glTF extension '%s' uses its core fallback",extension);
+        else if(!known(extension)&&!asset_is(extension,"VRMC_materials_mtoon"))
+            asset.ctx.addWarning("scene3d asset: optional glTF extension '%s' uses its core fallback",extension);
     }
     return g.load_buffers()&&g.load_views()&&g.load_materials()&&g.hierarchy()&&g.load_skins()&&g.load_scene()&&g.load_animations();
 }
@@ -728,10 +816,13 @@ static uint32_t glb_word(const char* bytes) {
     const uint8_t* p=(const uint8_t*)bytes;
     return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);
 }
-bool asset_import_glb(SceneAsset& asset,const char* source,size_t length) {
+struct GlbChunk { uint32_t kind; const char* data; size_t length; };
+struct GlbParts { GlbChunk json={}, binary={}; bool has_binary=false; };
+static bool glb_chunks(SceneAsset& asset,const char* source,size_t length,
+        GlbParts& parts,lam::ArrayList<GlbChunk>* chunks=nullptr) {
     if(length<20||memcmp(source,"glTF",4)||glb_word(source+4)!=2||glb_word(source+8)!=length)
         return asset.fail("invalid GLB 2.0 header or declared length");
-    const char* json=nullptr;size_t json_length=0;const uint8_t* binary=nullptr;size_t binary_length=0;
+    bool json=false, binary=false; unsigned chunk_index=0;
     for(size_t offset=12;offset<length;) {
         if(length-offset<8) return asset.fail("truncated GLB chunk header");
         uint32_t size=glb_word(source+offset),kind=glb_word(source+offset+4);offset+=8;
@@ -739,16 +830,59 @@ bool asset_import_glb(SceneAsset& asset,const char* source,size_t length) {
         if(!json&&kind!=0x4e4f534a) return asset.fail("GLB JSON must be the first chunk");
         if(kind==0x4e4f534a) {
             if(json) return asset.fail("duplicate GLB JSON chunk");
-            json=source+offset;json_length=size;
+            json=true;parts.json={kind,source+offset,size};
         } else if(kind==0x004e4942) {
             if(binary) return asset.fail("duplicate GLB BIN chunk");
-            binary=(const uint8_t*)source+offset;binary_length=size;
+            if(chunk_index!=1) return asset.fail("GLB BIN must be the second chunk");
+            binary=true;parts.binary={kind,source+offset,size};parts.has_binary=true;
+        }
+        // the retained chunk index shares the asset buffer memory budget.
+        if(chunks) {
+            if(chunks->size()>=SCENE_ASSET_BUFFER_LIMIT/sizeof(GlbChunk)) return asset.fail("GLB chunk quota exceeded");
+            if(!chunks->append({kind,source+offset,size})) return asset.fail("GLB chunk allocation failed");
         }
         offset+=size;
+        chunk_index++;
     }
-    if(!json||!input_parse_model(asset.ctx.input(),json,json_length,"gltf")||asset.ctx.input()->parse_failed)
-        return asset.fail("invalid GLB JSON document");
-    // D5.1.3: import copies decoded values into the destination Input before the source bytes expire.
-    return asset_import_gltf(asset,asset.ctx.input()->root,binary,binary_length);
+    return json || asset.fail("missing GLB JSON chunk");
 }
+static bool glb_parse_json(SceneAsset& asset,const GlbParts& parts) {
+    Input* input=asset.ctx.input();
+    if(!input_parse_model(input,parts.json.data,parts.json.length,"gltf")||input->parse_failed)
+        return asset.fail("invalid GLB JSON document");
+    const char* version=asset_field(asset_field(asset_read(input->root),"asset"),"version").cstring();
+    return asset_is(version,"2.0") || asset.fail("only glTF 2.0 is supported");
+}
+bool asset_import_glb(SceneAsset& asset,const char* source,size_t length) {
+    GlbParts parts;
+    if(!glb_chunks(asset,source,length,parts)) return false;
+    if(!glb_parse_json(asset,parts)) return false;
+    // D5.1.3: import copies decoded values into the destination Input before the source bytes expire.
+    return asset_import_gltf(asset,asset.ctx.input()->root,
+        parts.has_binary?(const uint8_t*)parts.binary.data:nullptr,parts.binary.length);
+}
+}
+
+void input_glb_document(Input* input,const char* source,size_t length) {
+    using namespace lambda;
+    SceneAsset asset(input);
+    if(length>SCENE_GLB_FILE_LIMIT) { asset.fail("GLB document exceeds the source size limit");asset.finish();return; }
+    GlbParts parts;lam::ArrayList<GlbChunk> chunks;
+    if(!glb_chunks(asset,source,length,parts,&chunks)) { asset.finish(); return; }
+    if(!glb_parse_json(asset,parts)) { asset.finish();return; }
+    Item document=input->root;
+    asset.root=asset.element("glb-document");
+    asset.attr(asset.root,"json",document);
+    // keep all non-JSON chunks in order; opaque data must survive source disposal.
+    for(size_t i=1;i<chunks.size();i++) {
+        auto& chunk=chunks[i];Item record=asset.element("chunk");
+        asset.attr(record,"kind",asset.ctx.builder.createInt(chunk.kind));
+        if(chunk.length) {
+            Binary* data=asset.ctx.builder.createBinary(chunk.data,chunk.length);
+            if(!data) { asset.fail("GLB chunk allocation failed");break; }
+            asset.attr(record,"data",Item{.item=x2it(data)});
+        }
+        asset.append(asset.root,record);
+    }
+    asset.finish();
 }

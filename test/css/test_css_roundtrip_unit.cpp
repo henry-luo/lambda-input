@@ -555,6 +555,19 @@ class CssFileRoundtripTest : public CssRoundtripTest,
                               public ::testing::WithParamInterface<std::string> {
 };
 
+TEST_F(CssRoundtripTest, FunctionalSelectorArgumentsRetainQuotesAndCombinators) {
+    const char* css = ".form-select:not([size=\"1\"]) { color:red } "
+        ":is(.ancestor .child, [data-value=\"a b\"]) { color:blue }";
+    CssStylesheet* original = ParseCSS(css); ASSERT_NE(original, nullptr);
+    ASSERT_EQ(original->rule_count, 2u);
+    const char* formatted = FormatStylesheet(original); ASSERT_NE(formatted, nullptr);
+    EXPECT_NE(strstr(formatted, "[size=\"1\"]"), nullptr);
+    EXPECT_NE(strstr(formatted, ".ancestor .child"), nullptr);
+    EXPECT_NE(strstr(formatted, "[data-value=\"a b\"]"), nullptr);
+    CssStylesheet* reparsed = ParseCSS(formatted); ASSERT_NE(reparsed, nullptr);
+    EXPECT_EQ(reparsed->rule_count, original->rule_count);
+}
+
 TEST_P(CssFileRoundtripTest, FileRoundtrip) {
     std::string filepath = GetParam();
     std::string basename = FileUtils::GetBasename(filepath);
