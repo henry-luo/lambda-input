@@ -328,7 +328,7 @@ struct Gltf {
                     return fail("invalid MToon outline mode");
                 a.attr(material,"mtoon-outline-mode",a.symbol(asset_is(outline,"worldCoordinates")?"world":
                     asset_is(outline,"screenCoordinates")?"screen":"none"));
-                a.ctx.addWarning("scene3d asset: MToon outline coverage is partial; preview omits UV animation and full indirect lighting; default linear blending differs from display-space previews");
+                a.ctx.addWarning("scene3d asset: MToon outline, UV animation and indirect lighting coverage are partial; default linear blending differs from display-space previews");
             }
             // source identity binds VRM expressions even when materials share names.
             a.attr(material,"gltf-material",a.ctx.builder.createInt(i));

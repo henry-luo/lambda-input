@@ -116,10 +116,11 @@ const char* PART_NAMES[PART_COUNT] = {"bufferViews", "accessors", "meshes", "mat
 
 struct GltfDefinition { const char* id; const char* tag; const void* element; };
 struct GltfCache { const void* first; const void* second; int index; };
+struct GltfMeshCache { const void* first; const void* second; int topology, index; };
 struct GltfGeometry {
     const void* element; int position, normal, uv, color, indices, tangent, uv1;
     unsigned morph_count, morph_offset;
-    int joints, weights; unsigned max_joint;
+    int joints, weights; unsigned max_joint; int topology;
 };
 struct GltfNodeId { const char* id; int index; bool matrix; unsigned morph_count; };
 struct GltfAnimationTarget { int node; const char* property; };
@@ -132,7 +133,8 @@ struct GltfExport {
     unsigned counts[PART_COUNT] = {};
     lam::ArrayList<StrBuf*> nodes;               // node JSON by index, filled after children
     lam::ArrayList<GltfDefinition> definitions;
-    lam::ArrayList<GltfCache> materials, textures, meshes;
+    lam::ArrayList<GltfCache> materials, textures;
+    lam::ArrayList<GltfMeshCache> meshes;
     lam::ArrayList<GltfGeometry> geometries;
     lam::ArrayList<int> morph_position_accessors, morph_normal_accessors;
     lam::ArrayList<GltfNodeId> node_ids;
@@ -263,9 +265,11 @@ struct GltfExport {
 
     // ---- geometry, materials and textures ----
 
-    bool geometry(ElementReader e, GltfGeometry* out) {
-        for (auto& g : geometries) if (g.element == e.element()) { *out = g; return true; }
+    bool geometry(ElementReader e, int topology, GltfGeometry* out) {
+        for (auto& g : geometries) if (g.element == e.element() && g.topology == topology) { *out = g; return true; }
         const char* type = text(e, "type");
+        if (topology != SCENE_TRIANGLES && (!type || strcmp(type, "buffer")))
+            return fail("point and line export requires buffer geometry");
         unsigned color_width=3;
         lam::ArrayList<float> positions, normals, uvs, uvs1, colors, tangents; lam::ArrayList<uint32_t> indices;
         if (type && (!strcmp(type, "box") || !strcmp(type, "plane"))) {
@@ -285,9 +289,17 @@ struct GltfExport {
             if (!stream(e, "positions", pv) || !stream(e, "normals", nv) || !stream(e, "uvs", uv) ||
                 !stream(e, "uvs1", uv1) || !stream(e, "colors", cv) || !stream(e, "tangents", tv) || !stream(e, "indices", iv)) return false;
             size_t vertices = pv.size() / 3;
+            size_t count = iv.size() ? iv.size() : vertices;
+            bool invalid_topology = topology == SCENE_TRIANGLES ? count % 3 != 0 :
+                topology == SCENE_SEGMENTS ? count < 2 || count % 2 != 0 : topology == SCENE_LINE ? count < 2 : false;
             if (!pv.size() || pv.size() % 3 || (nv.size() && nv.size() != pv.size()) || (uv.size() && uv.size() != vertices * 2) ||
                 (uv1.size() && uv1.size() != vertices * 2) || (cv.size() && cv.size() != pv.size() && cv.size() != vertices * 4) || (tv.size() && tv.size() != vertices * 4) ||
-                (iv.size() ? iv.size() % 3 : vertices % 3)) return fail("invalid geometry component counts");
+                invalid_topology) return fail("invalid geometry component counts");
+            if (topology != SCENE_TRIANGLES && (uv.size() || uv1.size() || tv.size() ||
+                !e.get_attr("point-sizes").isNull() ||
+                !e.get_attr("skin-indices").isNull() || !e.get_attr("skin-weights").isNull() ||
+                !e.get_attr("morph-positions").isNull() || !e.get_attr("morph-normals").isNull()))
+                return fail("point and line export does not preserve UVs, tangents, per-vertex sizes or deformation");
             // both sides keep the bitangent toward the image's top, so the handedness carries over unchanged
             if (!float_stream(tv,tangents) || !float_stream(pv,positions) || !float_stream(nv,normals) ||
                 !float_stream(uv,uvs) || !float_stream(uv1,uvs1)) return false;
@@ -297,13 +309,13 @@ struct GltfExport {
                 colors.append((float)(i%color_width==3?v:color_srgb_to_linear(v)));
             }
             for (double v : iv) { if (v < 0 || v >= vertices || floor(v) != v) return fail("geometry index out of bounds"); indices.append((uint32_t)v); }
-            if (normals.empty()) {
+            if (normals.empty() && topology == SCENE_TRIANGLES) {
                 // the renderer smooths buffer geometry without normals; export the same normals.
                 for (size_t i = 0; i < positions.size(); i++) normals.append(0);
                 mesh_accumulate_normals(positions.data(), indices.size() ? indices.data() : nullptr,
                     (unsigned)(indices.size() ? indices.size() : vertices), normals.data());
             }
-            for (size_t i = 0; i < vertices; i++) {
+            for (size_t i = 0; i < vertices && normals.size(); i++) {
                 float* n = normals.data() + i * 3;
                 // accumulate in double so finite float32 normals cannot overflow their length.
                 double length = sqrt((double)n[0] * n[0] + (double)n[1] * n[1] + (double)n[2] * n[2]);
@@ -313,8 +325,9 @@ struct GltfExport {
         } else return fail("unknown geometry type");
         // native raster UVs start at the lower left; glTF image UVs start at the top.
         for(auto* stream:{&uvs,&uvs1}) for(size_t i=1;i<stream->size();i+=2) (*stream)[i]=1-(*stream)[i];
-        GltfGeometry g = {e.element(), -1, -1, -1, -1, -1, -1, -1, 0, 0, -1, -1, 0};
-        g.position = floats(positions, 3, "VEC3", true); g.normal = floats(normals, 3, "VEC3");
+        GltfGeometry g = {e.element(), -1, -1, -1, -1, -1, -1, -1, 0, 0, -1, -1, 0, topology};
+        g.position = floats(positions, 3, "VEC3", true);
+        if (normals.size()) g.normal = floats(normals, 3, "VEC3");
         if (uvs.size()) g.uv = floats(uvs, 2, "VEC2");
         if (uvs1.size()) g.uv1 = floats(uvs1, 2, "VEC2");
         if (colors.size()) g.color = floats(colors, color_width, color_width==4?"VEC4":"VEC3");
@@ -547,15 +560,24 @@ struct GltfExport {
         unlit |= is_unlit; emissive_strength |= strength;
         materials.append({e.element(), nullptr, index}); return index;
     }
-    int mesh(ElementReader e,GltfGeometry* result_geometry) {
+    int mesh(ElementReader e, int topology, GltfGeometry* result_geometry) {
         ElementReader geometry_element, material_element;
         if (!resource(e, "geometry", "geometry", &geometry_element) || !resource(e, "material", "material", &material_element)) return -1;
-        GltfGeometry g; if (!geometry(geometry_element, &g)) return -1;
+        if (topology != SCENE_TRIANGLES) {
+            const char* kind = text(material_element, "type");
+            bool maps = !material_element.get_attr("texture").isNull() || material_element.findChildElement("texture").isValid();
+            for (const auto& spec : scene3d_map_specs) maps |= !material_element.get_attr(spec.attribute).isNull();
+            if (!kind || strcmp(kind, "basic") || maps || !material_element.get_attr("emissive").isNull()) {
+                fail("point and line styling requires an untextured basic material"); return -1;
+            }
+        }
+        GltfGeometry g; if (!geometry(geometry_element, topology, &g)) return -1;
         *result_geometry=g;
-        for (auto& m : meshes) if (m.first == geometry_element.element() && m.second == material_element.element()) return m.index;
+        for (auto& m : meshes) if (m.first == geometry_element.element() && m.second == material_element.element() && m.topology == topology) return m.index;
         int material_index = material(material_element); if (material_index < 0) return -1;
         int index; StrBuf* out = begin(MESHES, &index);
-        strbuf_append_format(out, "{\"primitives\":[{\"attributes\":{\"POSITION\":%d,\"NORMAL\":%d", g.position, g.normal);
+        strbuf_append_format(out, "{\"primitives\":[{\"attributes\":{\"POSITION\":%d", g.position);
+        if (g.normal >= 0) strbuf_append_format(out, ",\"NORMAL\":%d", g.normal);
         if (g.uv >= 0) strbuf_append_format(out, ",\"TEXCOORD_0\":%d", g.uv);
         if (g.uv1 >= 0) strbuf_append_format(out, ",\"TEXCOORD_1\":%d", g.uv1);
         if (g.color >= 0) strbuf_append_format(out, ",\"COLOR_0\":%d", g.color);
@@ -564,6 +586,8 @@ struct GltfExport {
         strbuf_append_char(out, '}');
         if (g.indices >= 0) strbuf_append_format(out, ",\"indices\":%d", g.indices);
         strbuf_append_format(out, ",\"material\":%d", material_index);
+        if (topology != SCENE_TRIANGLES) strbuf_append_format(out, ",\"mode\":%d",
+            topology == SCENE_POINTS ? 0 : topology == SCENE_SEGMENTS ? 1 : 3);
         if(g.morph_count) {
             strbuf_append_str(out,",\"targets\":[");
             for(unsigned t=0;t<g.morph_count;t++) {
@@ -575,7 +599,7 @@ struct GltfExport {
             strbuf_append_char(out,']');
         }
         strbuf_append_str(out,"}]}");
-        meshes.append({geometry_element.element(), material_element.element(), index}); return index;
+        meshes.append({geometry_element.element(), material_element.element(), topology, index}); return index;
     }
 
     // ---- nodes ----
@@ -704,11 +728,19 @@ struct GltfExport {
     // a node for e and its subtree; -1 means the element has no glTF node
     int node(ElementReader e, unsigned depth = 0, const Scene3dMatrix* parent = nullptr) {
         if(e.hasTag("lod")) {fail("distance LOD selection is not exported to glTF");return -1;}
-        if(scene3d_drawable_kind(e.tagName())>0) {fail("point, sprite and line styling is not exported to glTF");return -1;}
+        int topology = scene3d_drawable_kind(e.tagName());
         if (error) return -1;
         if (depth > 64) { fail("scene hierarchy exceeds depth 64"); return -1; }
         ItemReader visible = e.get_attr("visible");
         if (visible.isBool() && !visible.asBool()) return -1;
+        if (topology == SCENE_SPRITE) {fail("sprite styling is not exported to glTF");return -1;}
+        if (topology > SCENE_TRIANGLES) {
+            const char* mode = text(e, "size-mode"); double size;
+            if ((!e.get_attr("size-mode").isNull() && !mode) || (mode && strcmp(mode, "screen")) ||
+                !attr_number(e, topology == SCENE_POINTS ? "size" : "width", 1, &size) || size != 1) {
+                fail("point and line styling requires unit screen size"); return -1;
+            }
+        }
         bool branch = e.hasTag("scene") || e.hasTag("group") || e.hasTag("rigid-body") || e.hasTag("skeleton") || e.hasTag("bone") || e.hasTag("bone-group");
         if (e.hasTag("animation-clip")) { animation_clips.append(e.element()); return -1; }
         if (e.hasTag("motion-controller")) { fail("motion controllers are not exported"); return -1; }
@@ -716,7 +748,7 @@ struct GltfExport {
         const char* type = text(e, "type");
         if (e.hasTag("resources") || e.hasTag("geometry") || e.hasTag("material") || e.hasTag("texture") ||
             e.hasTag("physics") || e.hasTag("collider") || e.hasTag("joint") || (e.hasTag("light") && type && !strcmp(type, "ambient"))) return -1;
-        bool is_mesh = e.hasTag("mesh"), is_light = e.hasTag("light"), is_camera = e.hasTag("camera");
+        bool is_mesh = topology >= SCENE_TRIANGLES, is_light = e.hasTag("light"), is_camera = e.hasTag("camera");
         if (!branch && !is_mesh && !is_light && !is_camera) { fail("unknown scene element"); return -1; }
         int index = new_node(); StrBuf* out = strbuf_new();
         const char* id = text(e, "id");
@@ -734,7 +766,7 @@ struct GltfExport {
         node_refs.append({e.element(),index,world});
         lam::ArrayList<int> children;
         if (is_mesh) {
-            GltfGeometry geometry;int mesh_index = mesh(e,&geometry); if (mesh_index < 0) { strbuf_free(out); return -1; }
+            GltfGeometry geometry;int mesh_index = mesh(e,topology,&geometry); if (mesh_index < 0) { strbuf_free(out); return -1; }
             unsigned morph_count=geometry.morph_count;
             const char* skeleton=text(e,"skeleton");
             if((skeleton!=nullptr)!=(geometry.joints>=0)) {strbuf_free(out);fail("skinned mesh requires both skeleton and skin attributes");return -1;}

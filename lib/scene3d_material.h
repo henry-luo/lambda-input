@@ -79,7 +79,8 @@ static inline bool scene3d_physical_valid(const Scene3dPhysicalSpec& spec,double
 enum Scene3dMtoonValue { SCENE_TOON_SHIFT, SCENE_TOON_TOONY, SCENE_TOON_SHIFT_SCALE,
     SCENE_TOON_RIM_MIX, SCENE_TOON_RIM_POWER, SCENE_TOON_RIM_LIFT,
     SCENE_TOON_OUTLINE_WIDTH, SCENE_TOON_OUTLINE_MIX,
-    SCENE_TOON_UV_SCROLL_X, SCENE_TOON_UV_SCROLL_Y, SCENE_TOON_UV_ROTATION, SCENE_TOON_VALUE_COUNT };
+    SCENE_TOON_UV_SCROLL_X, SCENE_TOON_UV_SCROLL_Y, SCENE_TOON_UV_ROTATION,
+    SCENE_TOON_GI_EQUALIZATION, SCENE_TOON_VALUE_COUNT };
 struct Scene3dMtoonSpec { const char *attribute, *gltf; double fallback; Scene3dPhysicalRange range; };
 static const Scene3dMtoonSpec scene3d_mtoon_specs[SCENE_TOON_VALUE_COUNT]={
     {"mtoon-shift","shadingShiftFactor",0,SCENE_FINITE},
@@ -92,7 +93,8 @@ static const Scene3dMtoonSpec scene3d_mtoon_specs[SCENE_TOON_VALUE_COUNT]={
     {"mtoon-outline-mix","outlineLightingMixFactor",1,SCENE_UNIT},
     {"mtoon-uv-scroll-x","uvAnimationScrollXSpeedFactor",0,SCENE_FINITE},
     {"mtoon-uv-scroll-y","uvAnimationScrollYSpeedFactor",0,SCENE_FINITE},
-    {"mtoon-uv-rotation","uvAnimationRotationSpeedFactor",0,SCENE_FINITE}
+    {"mtoon-uv-rotation","uvAnimationRotationSpeedFactor",0,SCENE_FINITE},
+    {"mtoon-gi-equalization","giEqualizationFactor",.9,SCENE_UNIT}
 };
 enum Scene3dMtoonColor { SCENE_TOON_SHADE, SCENE_TOON_RIM, SCENE_TOON_MATCAP, SCENE_TOON_OUTLINE, SCENE_TOON_COLOR_COUNT };
 struct Scene3dMtoonColorSpec { const char *attribute, *gltf, *fallback; double gltf_fallback; };

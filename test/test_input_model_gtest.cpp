@@ -2011,6 +2011,73 @@ TEST_F(ModelInputTest, PointAndLinePrimitivesKeepSourceCoordinatesAndShareTheirU
     invalid_mutations(file->root.get_string()->chars,cases);
 }
 
+TEST_F(ModelInputTest, GltfExportsDefaultUntexturedPointAndLineTopologies) {
+    Input* owner=InputManager::create_input(nullptr);MarkBuilder b(owner);
+    const double positions[]={0,0,0,1,0,0,1,1,0,0,0,0,1,1,0,0,1,0};
+    Item geometry=b.element("geometry").attr("id","shared-geometry").attr("type","buffer")
+        .attr("positions",model_numbers(b,positions,18)).final();
+    Item material=b.element("material").attr("id","shared-material").attr("type","basic").attr("color","#ff0000").final();
+    Item resources=b.element("resources").child(geometry).child(material).final();
+    auto drawable=[&](const char* tag) {return b.element(tag).attr("geometry","shared-geometry").attr("material","shared-material").final();};
+    Item scene=b.element("scene").child(resources).child(drawable("points")).child(drawable("line-segments"))
+        .child(drawable("line")).child(drawable("points")).child(drawable("mesh")).final();
+    for (bool binary : {false,true}) {
+        SCOPED_TRACE(binary);StrBuf* out=strbuf_new();const char* error=nullptr;
+        ASSERT_TRUE(format_gltf_bytes(scene,binary,out,&error))<<(error?error:"");
+        Input* document=parse(out->str,binary?"glb-document":"json",binary?"drawables.glb":"drawables.json",out->length);
+        Input* projected=parse(out->str,"scene3d-asset",binary?"drawables.glb":"drawables.gltf",out->length);
+        strbuf_free(out);ASSERT_NE(document,nullptr);ASSERT_FALSE(document->parse_failed);
+        ASSERT_NE(projected,nullptr);ASSERT_FALSE(projected->parse_failed)<<projected->parse_error_message;
+        MapReader json=binary?ElementReader(document->root).get_attr("json").asMap():ItemReader(document->root.to_const()).asMap();
+        auto meshes=json.get("meshes").asArray();ASSERT_EQ(meshes.length(),4);
+        const int expected_modes[]={0,1,3};
+        for (int i=0;i<3;i++) {
+            auto primitive=meshes.get(i).asMap().get("primitives").asArray().get(0).asMap();
+            EXPECT_EQ(primitive.get("mode").asInt(),expected_modes[i]);
+            EXPECT_TRUE(primitive.get("attributes").asMap().get("NORMAL").isNull());
+        }
+        auto triangle=meshes.get(3).asMap().get("primitives").asArray().get(0).asMap();
+        EXPECT_TRUE(triangle.get("mode").isNull());
+        EXPECT_FALSE(triangle.get("attributes").asMap().get("NORMAL").isNull());
+        for (const char* kind : {"points","line-segments","line"}) {
+            lam::ArrayList<ElementReader> items;model_elements(ElementReader(projected->root),kind,&items);
+            ASSERT_EQ(items.size(),!strcmp(kind,"points")?2u:1u);
+            for (auto& item : items) {
+                auto positions_out=item.findChildElement("geometry").get_attr("positions").asArray();
+                ASSERT_EQ(positions_out.length(),18);EXPECT_DOUBLE_EQ(positions_out.get(3).asFloat(),1);
+            }
+        }
+    }
+    Item wide=b.element("points").attr("size",2.0).child(geometry).child(material).final();
+    Item world=b.element("line").attr("size-mode","world").child(geometry).child(material).final();
+    Item bad_mode=b.element("line").attr("size-mode",2).child(geometry).child(material).final();
+    const double odd[]={0,1,2};
+    Item odd_geometry=b.element("geometry").attr("type","buffer").attr("positions",model_numbers(b,positions,18))
+        .attr("indices",model_numbers(b,odd,3)).final();
+    Item odd_line=b.element("line-segments").child(odd_geometry).child(material).final();
+    const double uv[]={0,0,1,0,1,1,0,0,1,1,0,1};
+    Item uv_geometry=b.element("geometry").attr("type","buffer").attr("positions",model_numbers(b,positions,18))
+        .attr("uvs",model_numbers(b,uv,12)).final();
+    Item uv_points=b.element("points").child(uv_geometry).child(material).final();
+    Item skinned_geometry=b.element("geometry").attr("type","buffer").attr("positions",model_numbers(b,positions,18))
+        .attr("skin-indices",model_numbers(b,odd,3)).final();
+    Item skinned_points=b.element("points").child(skinned_geometry).child(material).final();
+    const double sizes[]={1,1,1,1,1,2};
+    Item sized_geometry=b.element("geometry").attr("type","buffer").attr("positions",model_numbers(b,positions,18))
+        .attr("point-sizes",model_numbers(b,sizes,6)).final();
+    Item sized_points=b.element("points").child(sized_geometry).child(material).final();
+    for (Item bad : {wide,world,bad_mode,odd_line,uv_points,skinned_points,sized_points}) {
+        StrBuf* out=strbuf_new();const char* error=nullptr;
+        EXPECT_FALSE(format_gltf_bytes(b.element("scene").child(bad).final(),true,out,&error));
+        EXPECT_NE(error,nullptr);strbuf_free(out);
+    }
+    // Invisible subtrees are omitted before their unsupported styling is inspected.
+    Item hidden=b.element("points").attr("visible",false).attr("size",2.0).child(geometry).child(material).final();
+    StrBuf* out=strbuf_new();const char* error=nullptr;
+    EXPECT_TRUE(format_gltf_bytes(b.element("scene").child(hidden).final(),true,out,&error))<<(error?error:"");
+    strbuf_free(out);
+}
+
 TEST_F(ModelInputTest, MToonProjectsShadingAndTakesPrecedenceOverUnlitFallback) {
     const char* source = R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
         "buffers":[{"byteLength":60,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/"}],
@@ -2020,7 +2087,7 @@ TEST_F(ModelInputTest, MToonProjectsShadingAndTakesPrecedenceOverUnlitFallback) 
         "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"material":0}]}],
         "extensionsUsed":["KHR_materials_unlit","VRMC_materials_mtoon"],"materials":[{"alphaMode":"BLEND","extensions":{
         "KHR_materials_unlit":{},"VRMC_materials_mtoon":{"specVersion":"1.0","shadeColorFactor":[1,0,0],
-        "shadingShiftFactor":0.2,"shadingToonyFactor":0.7,"shadeMultiplyTexture":{"index":0},
+        "shadingShiftFactor":0.2,"shadingToonyFactor":0.7,"giEqualizationFactor":0.6,"shadeMultiplyTexture":{"index":0},
         "shadingShiftTexture":{"index":0,"scale":0.5},"parametricRimColorFactor":[0,1,0],
         "rimLightingMixFactor":0.3,"parametricRimFresnelPowerFactor":2,"parametricRimLiftFactor":0.1,
         "rimMultiplyTexture":{"index":0},"matcapFactor":[1,0,1],"matcapTexture":{"index":0},
@@ -2036,6 +2103,7 @@ TEST_F(ModelInputTest, MToonProjectsShadingAndTakesPrecedenceOverUnlitFallback) 
     EXPECT_STREQ(material.get_attr("mtoon-shade").cstring(),"#ff0000");
     EXPECT_DOUBLE_EQ(material.get_attr("mtoon-shift").asFloat(),.2);
     EXPECT_DOUBLE_EQ(material.get_attr("mtoon-toony").asFloat(),.7);
+    EXPECT_DOUBLE_EQ(material.get_attr("mtoon-gi-equalization").asFloat(),.6);
     EXPECT_FALSE(material.get_attr("mtoon-shade-texture").isNull());
     EXPECT_FALSE(material.get_attr("mtoon-shift-texture").isNull());
     EXPECT_DOUBLE_EQ(material.get_attr("mtoon-shift-scale").asFloat(),.5);
@@ -2062,6 +2130,7 @@ TEST_F(ModelInputTest, MToonProjectsShadingAndTakesPrecedenceOverUnlitFallback) 
     EXPECT_NE(strstr(error,"MToon"),nullptr);strbuf_free(output);
     const ModelMutation cases[]={{"\"specVersion\":\"1.0\"","\"specVersion\":\"2.0\""},
         {"\"shadingToonyFactor\":0.7","\"shadingToonyFactor\":1.1"},
+        {"\"giEqualizationFactor\":0.6","\"giEqualizationFactor\":1.1"},
         {"\"shadeColorFactor\":[1,0,0]","\"shadeColorFactor\":[1,0]"},
         {"\"rimLightingMixFactor\":0.3","\"rimLightingMixFactor\":1.3"},
         {"\"parametricRimFresnelPowerFactor\":2","\"parametricRimFresnelPowerFactor\":-1"},

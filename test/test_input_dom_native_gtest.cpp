@@ -722,7 +722,9 @@ TEST(InputDomNativeTest, FindsBackedChildSlotsAcrossNodeKinds) {
     ASSERT_TRUE(dom_remove_prepared_backed_child(parent, detached));
     DomText* inserted = DomText::create_detached_copy(document, "new", 3);
     ASSERT_NE(inserted, nullptr);
-    EXPECT_EQ(dom_node_ancestor_document(inserted), nullptr);
+    // Registered character data retains its owner even outside the tree.
+    EXPECT_EQ(inserted->parent, nullptr);
+    EXPECT_EQ(dom_node_ancestor_document(inserted), document);
     ASSERT_TRUE(dom_insert_prepared_backed_text(parent, inserted, child));
     EXPECT_EQ(parent->first_child, inserted);
     EXPECT_EQ(dom_backed_node_index(parent, inserted), 0);
@@ -738,6 +740,8 @@ TEST(InputDomNativeTest, FindsBackedChildSlotsAcrossNodeKinds) {
     EXPECT_EQ(dom_element_backing(destination)->length, 0);
     EXPECT_EQ(parent->first_child, inserted);
     ASSERT_TRUE(dom_remove_prepared_backed_child(parent, inserted));
+    EXPECT_EQ(inserted->parent, nullptr);
+    EXPECT_EQ(dom_node_ancestor_document(inserted), document);
     EXPECT_FALSE(dom_remove_prepared_backed_child(parent, detached));
     ASSERT_TRUE(dom_remove_prepared_backed_child(parent, comment));
     EXPECT_EQ(dom_element_backing(parent)->length, 2);
@@ -766,8 +770,13 @@ TEST(InputDomNativeTest, FindsElementsByIdWithinTheSelectedTree) {
     DomDocument* document = dom_document_create(input);
     ASSERT_NE(document, nullptr);
     EXPECT_EQ(dom_mutation_epoch(nullptr), 0u);
-    document->mutation_epoch = UINT64_C(0x100000001);
-    EXPECT_EQ(dom_mutation_epoch(document), UINT64_C(0x100000001));
+    // The 32-bit epoch reserves its maximum value for unstamped cache entries.
+    document->mutation_epoch = DOM_MUTATION_EPOCH_UNSTAMPED - 2;
+    EXPECT_EQ(dom_mutation_epoch(document), DOM_MUTATION_EPOCH_UNSTAMPED - 2);
+    document->advance_mutation_epoch();
+    EXPECT_EQ(dom_mutation_epoch(document), DOM_MUTATION_EPOCH_UNSTAMPED - 1);
+    document->advance_mutation_epoch();
+    EXPECT_EQ(dom_mutation_epoch(document), 0u);
     document->mutation_epoch = 0;
     DomElement* root = DomElement::create(document, "html", nullptr);
     DomElement* parent = DomElement::create(document, "section", nullptr);
