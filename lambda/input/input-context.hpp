@@ -142,7 +142,4 @@ static_assert(sizeof(InputContext) < 1024, "InputContext must stay small: no emb
 
 } // namespace lambda
 
-// LaTeX command/environment classification — see input-latex-tables.h
-#include "input-latex-tables.h"
-
 #endif // LAMBDA_INPUT_CONTEXT_HPP
