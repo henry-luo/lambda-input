@@ -435,10 +435,13 @@ struct GltfExport {
         if (!type || (strcmp(type, "basic") && strcmp(type, "lambert") && strcmp(type, "standard") && strcmp(type, "physical"))) { fail("unknown material type"); return -1; }
         // The scene projection omits MToon extension data; use the retained document for lossless export.
         ItemReader toon=e.get_attr("mtoon");
-        if ((!toon.isNull() && (!toon.isBool() || toon.asBool())) || !e.get_attr("mtoon-shade").isNull() ||
-            !e.get_attr("mtoon-shift").isNull() || !e.get_attr("mtoon-toony").isNull() ||
-            !e.get_attr("mtoon-shade-texture").isNull() || !e.get_attr("mtoon-shift-texture").isNull() ||
-            !e.get_attr("mtoon-shift-scale").isNull()) {
+        bool toon_fields=!toon.isNull() && (!toon.isBool() || toon.asBool());
+        toon_fields|=!e.get_attr("mtoon-zwrite").isNull() || !e.get_attr("mtoon-queue").isNull() ||
+            !e.get_attr("mtoon-outline-mode").isNull();
+        for(const auto& spec:scene3d_mtoon_specs) toon_fields|=!e.get_attr(spec.attribute).isNull();
+        for(const auto& spec:scene3d_mtoon_colors) toon_fields|=!e.get_attr(spec.attribute).isNull();
+        for(const auto& spec:scene3d_map_specs) if(spec.owner==SCENE_MAP_TOON) toon_fields|=!e.get_attr(spec.attribute).isNull();
+        if (toon_fields) {
             fail("MToon scene materials require retained-document export"); return -1;
         }
         for(const auto& spec:scene3d_outdoor_specs) if(!e.get_attr(spec.attribute).isNull()) {fail("outdoor material effects are not exported");return -1;}

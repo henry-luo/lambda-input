@@ -305,18 +305,30 @@ struct Gltf {
             // glTF metallic-roughness is the native standard material; unlit is basic
             Item material=a.material("#ffffff",unlit?"basic":physical?"physical":"standard");
             if(toon) {
-                double shade[4]={0,0,0,1};auto color=asset_field(mtoon,"shadeColorFactor");
-                if(!color.isNull()) {
-                    if(asset_count(color)!=3) return fail("invalid MToon shade color");
-                    for(unsigned c=0;c<3;c++) {shade[c]=asset_component(color,c);if(!isfinite(shade[c])||shade[c]<0||shade[c]>1) return fail("invalid MToon shade color");}
+                for(const auto& spec:scene3d_mtoon_colors) {
+                    double rgb[4]={spec.gltf_fallback,spec.gltf_fallback,spec.gltf_fallback,1};
+                    auto color=asset_field(mtoon,spec.gltf);
+                    if(!color.isNull()) {
+                        if(asset_count(color)!=3) return fail("invalid MToon color");
+                        for(unsigned c=0;c<3;c++) {rgb[c]=asset_component(color,c);if(!isfinite(rgb[c])||rgb[c]<0||rgb[c]>1) return fail("invalid MToon color");}
+                    }
+                    a.attr(material,spec.attribute,asset_color(a,rgb));
                 }
-                double shift,toony;
-                if(!factor(mtoon,"shadingShiftFactor",0,-FLT_MAX,FLT_MAX,&shift)||
-                   !factor(mtoon,"shadingToonyFactor",.9,0,1,&toony)) return false;
+                for(const auto& spec:scene3d_mtoon_specs) if(spec.gltf) {
+                    double value;double low=spec.range==SCENE_FINITE?-FLT_MAX:0;
+                    double high=spec.range==SCENE_UNIT?1:FLT_MAX;
+                    if(!factor(mtoon,spec.gltf,spec.fallback,low,high,&value)) return false;
+                    a.attr(material,spec.attribute,a.number(value));
+                }
                 a.attr(material,"mtoon",a.ctx.builder.createBool(true));
-                a.attr(material,"mtoon-shade",asset_color(a,shade));
-                a.attr(material,"mtoon-shift",a.number(shift));a.attr(material,"mtoon-toony",a.number(toony));
-                a.ctx.addWarning("scene3d asset: MToon preview omits rim, outline, UV animation, transparency ordering and full indirect lighting");
+                auto outline_value=asset_field(mtoon,"outlineWidthMode");
+                if(!outline_value.isNull()&&!outline_value.isString()) return fail("invalid MToon outline mode");
+                const char* outline=outline_value.cstring();
+                if(outline&&!asset_is(outline,"none")&&!asset_is(outline,"worldCoordinates")&&!asset_is(outline,"screenCoordinates"))
+                    return fail("invalid MToon outline mode");
+                a.attr(material,"mtoon-outline-mode",a.symbol(asset_is(outline,"worldCoordinates")?"world":
+                    asset_is(outline,"screenCoordinates")?"screen":"none"));
+                a.ctx.addWarning("scene3d asset: MToon outline coverage is partial; preview omits UV animation and full indirect lighting; default linear blending differs from display-space previews");
             }
             // source identity binds VRM expressions even when materials share names.
             a.attr(material,"gltf-material",a.ctx.builder.createInt(i));
@@ -329,6 +341,17 @@ struct Gltf {
             a.attr(material,"color",asset_color(a,rgba));
             const char* alpha=asset_field(m,"alphaMode").cstring();
             if(alpha&&!asset_is(alpha,"OPAQUE")&&!asset_is(alpha,"BLEND")&&!asset_is(alpha,"MASK")) return fail("invalid alphaMode");
+            if(toon) {
+                auto zwrite=asset_field(mtoon,"transparentWithZWrite");
+                if(!zwrite.isNull()&&!zwrite.isBool()) return fail("invalid MToon depth-write flag");
+                bool depth_write=!zwrite.isNull()&&zwrite.asBool();
+                double queue;
+                if(!factor(mtoon,"renderQueueOffsetNumber",0,-9,9,&queue)||floor(queue)!=queue||
+                    !scene3d_mtoon_queue_valid((int)queue,asset_is(alpha,"BLEND"),depth_write))
+                    return fail("invalid MToon render queue");
+                a.attr(material,"mtoon-zwrite",a.ctx.builder.createBool(depth_write));
+                a.attr(material,"mtoon-queue",a.number(queue));
+            }
             a.attr(material,"alpha-mode",a.symbol(asset_is(alpha,"BLEND")?"blend":asset_is(alpha,"MASK")?"mask":"opaque"));
             a.attr(material,"opacity",a.number(asset_is(alpha,"BLEND")||asset_is(alpha,"MASK")?rgba[3]:1));
             if(asset_is(alpha,"MASK")) {
@@ -346,7 +369,9 @@ struct Gltf {
                 for(unsigned slot=SCENE_MAP_MTOON_SHADE;slot<SCENE_MAP_COUNT;slot++) {
                     const auto& spec=scene3d_map_specs[slot];auto info=asset_field(mtoon,spec.gltf);
                     if(info.isNull()) continue;
-                    if(!texture_ref(info,material,spec.attribute,used_uvs)) return false;
+                    // MatCap coordinates come from the view-space normal, not a mesh UV set.
+                    unsigned generated_uvs=0;
+                    if(!texture_ref(info,material,spec.attribute,slot==SCENE_MAP_MTOON_MATCAP?generated_uvs:used_uvs)) return false;
                     if(slot==SCENE_MAP_MTOON_SHIFT) {
                         double scale;if(!factor(info,"scale",1,-FLT_MAX,FLT_MAX,&scale)) return false;
                         a.attr(material,"mtoon-shift-scale",a.number(scale));
@@ -616,18 +641,21 @@ struct Gltf {
         asset_geometry_columns(a,geometry,columns);a.attr(geometry,"indices",a.floats(triangles.data(),triangles.size()));
         if(target_count) {
             lam::ArrayList<double> morph,normals;
-            for(size_t t=0;t<target_count;t++) for(unsigned k=0;k<2;k++) {
-                auto target=asset_at(targets,t);lam::ArrayList<double> data;
+            for(size_t t=0;t<target_count;t++) {
+                auto target=asset_at(targets,t);
                 if(!asset_field(target,"TANGENT").isNull()) return fail("morph tangent targets are not supported");
-                if(!asset_field(target,k?"NORMAL":"POSITION").isNull()) {if(!components(target,k?"NORMAL":"POSITION",3,data,true)||data.size()!=vertices*3) return fail("invalid morph target");}
-                else for(size_t i=0;i<vertices*3;i++) if(!data.append(0)) return fail("morph target allocation failed");
-                auto& destination=k?normals:morph;for(double value:data)
-                    if(!destination.append(value)) return fail("morph target allocation failed");
+                for(unsigned k=0;k<2;k++) {
+                    lam::ArrayList<double> data;
+                    if(!asset_field(target,k?"NORMAL":"POSITION").isNull()) {if(!components(target,k?"NORMAL":"POSITION",3,data,true)||data.size()!=vertices*3) return fail("invalid morph target");}
+                    else for(size_t i=0;i<vertices*3;i++) if(!data.append(0)) return fail("morph target allocation failed");
+                    auto& destination=k?normals:morph;for(double value:data)
+                        if(!destination.append(value)) return fail("morph target allocation failed");
+                }
             }
             a.attr(geometry,"morph-positions",a.floats(morph.data(),morph.size()));a.attr(geometry,"morph-normals",a.floats(normals.data(),normals.size()));
             auto weights=asset_field(node,"weights");if(weights.isNull()) weights=asset_field(mesh,"weights");
             if(!weights.isNull()&&asset_count(weights)!=target_count) return fail("morph weight count mismatch");
-            // Keep defaults sized to the source mesh, independently of the current renderer quota.
+            // Preserve one default for each source target.
             lam::ArrayList<double> values;
             for(size_t t=0;t<target_count;t++)
                 if(!values.append(asset_component(weights,t,0))) return fail("morph weight allocation failed");
@@ -732,7 +760,7 @@ struct Gltf {
                     int mi=integer(object("nodes",node),"mesh");auto primitives=asset_field(object("meshes",mi),"primitives");
                     count=asset_count(asset_field(asset_at(primitives,0),"targets"));
                     if(!count||count>SCENE3D_ANIMATION_COMPONENT_LIMIT||oc!=1) return fail("weights channel lacks matching morph targets");
-                    if(output.size()>1048576) return fail("morph animation component budget exceeded");
+                    if(output.size()>SCENE3D_ANIMATION_STREAM_LIMIT) return fail("morph animation component budget exceeded");
                     for(size_t p=0;p<asset_count(primitives);p++) {
                         if(asset_count(asset_field(asset_at(primitives,p),"targets"))!=count) return fail("primitive morph target counts differ");
                     }

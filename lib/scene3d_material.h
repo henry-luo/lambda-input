@@ -5,7 +5,8 @@ enum Scene3dMapSlot {
     SCENE_MAP_BASE, SCENE_MAP_METAL_ROUGH, SCENE_MAP_NORMAL, SCENE_MAP_OCCLUSION, SCENE_MAP_EMISSIVE,
     SCENE_MAP_CLEARCOAT, SCENE_MAP_CLEARCOAT_ROUGHNESS, SCENE_MAP_CLEARCOAT_NORMAL,
     SCENE_MAP_SHEEN_COLOR, SCENE_MAP_SHEEN_ROUGHNESS, SCENE_MAP_TRANSMISSION, SCENE_MAP_THICKNESS,
-    SCENE_MAP_MTOON_SHADE, SCENE_MAP_MTOON_SHIFT, SCENE_MAP_COUNT
+    SCENE_MAP_MTOON_SHADE, SCENE_MAP_MTOON_SHIFT, SCENE_MAP_MTOON_RIM, SCENE_MAP_MTOON_MATCAP,
+    SCENE_MAP_MTOON_OUTLINE, SCENE_MAP_MTOON_UV_MASK, SCENE_MAP_COUNT
 };
 enum Scene3dMapOwner { SCENE_MAP_PBR, SCENE_MAP_ROOT, SCENE_MAP_COAT, SCENE_MAP_SHEEN, SCENE_MAP_TRANSMIT, SCENE_MAP_VOLUME, SCENE_MAP_IOR, SCENE_MAP_TOON };
 struct Scene3dExtensionSpec { Scene3dMapOwner owner; const char* name; };
@@ -33,7 +34,11 @@ static const Scene3dMapSpec scene3d_map_specs[SCENE_MAP_COUNT]={
     {"transmission-texture","transmissionTexture","transmission_map",SCENE_MAP_TRANSMIT,false},
     {"thickness-texture","thicknessTexture","thickness_map",SCENE_MAP_VOLUME,false},
     {"mtoon-shade-texture","shadeMultiplyTexture","mtoon_shade_map",SCENE_MAP_TOON,true},
-    {"mtoon-shift-texture","shadingShiftTexture","mtoon_shift_map",SCENE_MAP_TOON,false}
+    {"mtoon-shift-texture","shadingShiftTexture","mtoon_shift_map",SCENE_MAP_TOON,false},
+    {"mtoon-rim-texture","rimMultiplyTexture","mtoon_rim_map",SCENE_MAP_TOON,true},
+    {"mtoon-matcap-texture","matcapTexture","mtoon_matcap_map",SCENE_MAP_TOON,true},
+    {"mtoon-outline-texture","outlineWidthMultiplyTexture","mtoon_outline_map",SCENE_MAP_TOON,false},
+    {"mtoon-uv-mask-texture","uvAnimationMaskTexture","mtoon_uv_mask_map",SCENE_MAP_TOON,false}
 };
 
 enum Scene3dPhysicalValue {
@@ -58,14 +63,46 @@ static const Scene3dPhysicalSpec scene3d_physical_specs[SCENE_PHYSICAL_COUNT]={
     // omitted distance means no absorption; zero is internal and is never an authored distance.
     {"attenuation-distance",0,SCENE_DISTANCE,SCENE_MAP_VOLUME,"attenuationDistance",0}
 };
-static inline bool scene3d_physical_valid(const Scene3dPhysicalSpec& spec,double value,bool authored) {
-    switch(spec.range) {
+static inline bool scene3d_range_valid(Scene3dPhysicalRange range,double value,bool authored) {
+    switch(range) {
     case SCENE_UNIT:return value>=0&&value<=1;
     case SCENE_NONNEGATIVE:return value>=0;
     case SCENE_REFRACTION:return value>=1;
     case SCENE_DISTANCE:return value>0||(!authored&&value==0);
     default:return true; // callers reject nonfinite numbers before this range check.
     }
+}
+static inline bool scene3d_physical_valid(const Scene3dPhysicalSpec& spec,double value,bool authored) {
+    return scene3d_range_valid(spec.range,value,authored);
+}
+// MToon import and rendering share defaults and ranges, including animated edits.
+enum Scene3dMtoonValue { SCENE_TOON_SHIFT, SCENE_TOON_TOONY, SCENE_TOON_SHIFT_SCALE,
+    SCENE_TOON_RIM_MIX, SCENE_TOON_RIM_POWER, SCENE_TOON_RIM_LIFT,
+    SCENE_TOON_OUTLINE_WIDTH, SCENE_TOON_OUTLINE_MIX,
+    SCENE_TOON_UV_SCROLL_X, SCENE_TOON_UV_SCROLL_Y, SCENE_TOON_UV_ROTATION, SCENE_TOON_VALUE_COUNT };
+struct Scene3dMtoonSpec { const char *attribute, *gltf; double fallback; Scene3dPhysicalRange range; };
+static const Scene3dMtoonSpec scene3d_mtoon_specs[SCENE_TOON_VALUE_COUNT]={
+    {"mtoon-shift","shadingShiftFactor",0,SCENE_FINITE},
+    {"mtoon-toony","shadingToonyFactor",.9,SCENE_UNIT},
+    {"mtoon-shift-scale",nullptr,1,SCENE_FINITE},
+    {"mtoon-rim-mix","rimLightingMixFactor",1,SCENE_UNIT},
+    {"mtoon-rim-power","parametricRimFresnelPowerFactor",5,SCENE_NONNEGATIVE},
+    {"mtoon-rim-lift","parametricRimLiftFactor",0,SCENE_FINITE},
+    {"mtoon-outline-width","outlineWidthFactor",0,SCENE_NONNEGATIVE},
+    {"mtoon-outline-mix","outlineLightingMixFactor",1,SCENE_UNIT},
+    {"mtoon-uv-scroll-x","uvAnimationScrollXSpeedFactor",0,SCENE_FINITE},
+    {"mtoon-uv-scroll-y","uvAnimationScrollYSpeedFactor",0,SCENE_FINITE},
+    {"mtoon-uv-rotation","uvAnimationRotationSpeedFactor",0,SCENE_FINITE}
+};
+enum Scene3dMtoonColor { SCENE_TOON_SHADE, SCENE_TOON_RIM, SCENE_TOON_MATCAP, SCENE_TOON_OUTLINE, SCENE_TOON_COLOR_COUNT };
+struct Scene3dMtoonColorSpec { const char *attribute, *gltf, *fallback; double gltf_fallback; };
+static const Scene3dMtoonColorSpec scene3d_mtoon_colors[SCENE_TOON_COLOR_COUNT]={
+    {"mtoon-shade","shadeColorFactor","#000000",0}, {"mtoon-rim","parametricRimColorFactor","#000000",0},
+    {"mtoon-matcap","matcapFactor","#ffffff",1}, {"mtoon-outline","outlineColorFactor","#000000",0}
+};
+// VRMC_materials_mtoon limits queue offsets within each alpha/depth-write group.
+static inline bool scene3d_mtoon_queue_valid(int offset,bool blend,bool depth_write) {
+    return !blend ? offset==0 : depth_write ? offset>=0 && offset<=9 : offset>=-9 && offset<=0;
 }
 enum Scene3dPhysicalColor { SCENE_SHEEN_COLOR, SCENE_ATTENUATION_COLOR, SCENE_PHYSICAL_COLORS };
 struct Scene3dPhysicalColorSpec {

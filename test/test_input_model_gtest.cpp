@@ -1589,25 +1589,32 @@ TEST_F(ModelInputTest, GltfExportAcceptsAvatarSizedMorphSets) {
     Input* owner=InputManager::create_input(nullptr);MarkBuilder b(owner);
     const double positions[]={0,0,0,1,0,0,0,1,0};
     // The upstream VRM twist sample has 57 face targets.
-    double deltas[57*9]={},weights[57]={};
+    double deltas[57*9]={},weights[57]={},animated[57*2]={},times[]={0,1};
     for(unsigned i=0;i<57;i++) deltas[i*9+2]=(double)i/57;
+    animated[57*2-1]=.75;
     Item material=b.element("material").attr("type","basic").final();
     Item geometry=b.element("geometry").attr("type","buffer").attr("positions",model_numbers(b,positions,9))
         .attr("morph-positions",model_numbers(b,deltas,57*9)).final();
     Item other_geometry=b.element("geometry").attr("type","buffer").attr("positions",model_numbers(b,positions,9))
         .attr("morph-positions",model_numbers(b,deltas,9)).final();
     Item other=b.element("mesh").attr("morph-weights",model_numbers(b,weights,1)).child(other_geometry).child(material).final();
-    Item mesh=b.element("mesh").attr("morph-weights",model_numbers(b,weights,57)).child(geometry).child(material).final();
+    Item mesh=b.element("mesh").attr("id","avatar-face").attr("morph-weights",model_numbers(b,weights,57)).child(geometry).child(material).final();
+    Item track=b.element("keyframe-track").attr("path","avatar-face.morph-weights").attr("type","vector")
+        .attr("times",model_numbers(b,times,2)).attr("values",model_numbers(b,animated,57*2)).final();
+    Item clip=b.element("animation-clip").child(track).final();
     StrBuf* output=strbuf_new();const char* error=nullptr;
-    ASSERT_TRUE(format_gltf_bytes(b.element("scene").child(other).child(mesh).final(),true,output,&error)) << (error?error:"");
+    ASSERT_TRUE(format_gltf_bytes(b.element("scene").child(other).child(mesh).child(clip).final(),true,output,&error)) << (error?error:"");
     Input* projected=parse(output->str,"scene3d-asset","avatar-morphs.glb",output->length);
     ASSERT_NE(projected,nullptr);ASSERT_FALSE(projected->parse_failed)<<projected->parse_error_message;
-    lam::ArrayList<ElementReader> projected_meshes,projected_geometry;
+    lam::ArrayList<ElementReader> projected_meshes,projected_geometry,projected_clips;
     model_elements(ElementReader(projected->root),"mesh",&projected_meshes);
     model_elements(ElementReader(projected->root),"geometry",&projected_geometry);
+    model_elements(ElementReader(projected->root),"animation-clip",&projected_clips);
     ASSERT_EQ(projected_meshes.size(),2u);ASSERT_EQ(projected_geometry.size(),2u);
     EXPECT_EQ(projected_meshes[1].get_attr("morph-weights").asArray().length(),57);
     EXPECT_NEAR(projected_geometry[1].get_attr("morph-positions").asArray().get(56*9+2).asFloat(),56.0/57,1e-6);
+    ASSERT_EQ(projected_clips.size(),1u);ASSERT_EQ(projected_clips[0].childCount(),1);
+    EXPECT_DOUBLE_EQ(projected_clips[0].childAt(0).asElement().get_attr("values").asArray().get(113).asFloat(),.75);
     Input* parsed=parse(output->str,"glb-document","avatar-morphs.glb",output->length);strbuf_free(output);
     ASSERT_NE(parsed,nullptr);ASSERT_FALSE(parsed->parse_failed)<<parsed->parse_error_message;
     MapReader json=ElementReader(parsed->root).get_attr("json").asMap();
@@ -2011,10 +2018,17 @@ TEST_F(ModelInputTest, MToonProjectsShadingAndTakesPrecedenceOverUnlitFallback) 
         "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}],
         "images":[{"uri":"data:image/png;base64,AAAA"}],"textures":[{"source":0}],
         "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"material":0}]}],
-        "extensionsUsed":["KHR_materials_unlit","VRMC_materials_mtoon"],"materials":[{"extensions":{
+        "extensionsUsed":["KHR_materials_unlit","VRMC_materials_mtoon"],"materials":[{"alphaMode":"BLEND","extensions":{
         "KHR_materials_unlit":{},"VRMC_materials_mtoon":{"specVersion":"1.0","shadeColorFactor":[1,0,0],
         "shadingShiftFactor":0.2,"shadingToonyFactor":0.7,"shadeMultiplyTexture":{"index":0},
-        "shadingShiftTexture":{"index":0,"scale":0.5}}}}]})";
+        "shadingShiftTexture":{"index":0,"scale":0.5},"parametricRimColorFactor":[0,1,0],
+        "rimLightingMixFactor":0.3,"parametricRimFresnelPowerFactor":2,"parametricRimLiftFactor":0.1,
+        "rimMultiplyTexture":{"index":0},"matcapFactor":[1,0,1],"matcapTexture":{"index":0},
+        "outlineWidthMode":"worldCoordinates","outlineWidthFactor":0.2,"outlineWidthMultiplyTexture":{"index":0},
+        "outlineColorFactor":[1,0,0],"outlineLightingMixFactor":0.5,
+        "uvAnimationMaskTexture":{"index":0},"uvAnimationScrollXSpeedFactor":0.2,
+        "uvAnimationScrollYSpeedFactor":-0.3,"uvAnimationRotationSpeedFactor":0.4,
+        "transparentWithZWrite":true,"renderQueueOffsetNumber":3}}}]})";
     Input* input=parse(source,"scene3d-asset","mtoon.gltf");ASSERT_NE(input,nullptr);ASSERT_FALSE(input->parse_failed)<<input->parse_error_message;
     lam::ArrayList<ElementReader> materials;model_elements(ElementReader(input->root),"material",&materials);
     ASSERT_GE(materials.size(),1u);ElementReader material=materials[0];
@@ -2025,11 +2039,54 @@ TEST_F(ModelInputTest, MToonProjectsShadingAndTakesPrecedenceOverUnlitFallback) 
     EXPECT_FALSE(material.get_attr("mtoon-shade-texture").isNull());
     EXPECT_FALSE(material.get_attr("mtoon-shift-texture").isNull());
     EXPECT_DOUBLE_EQ(material.get_attr("mtoon-shift-scale").asFloat(),.5);
+    EXPECT_STREQ(material.get_attr("mtoon-rim").cstring(),"#00ff00");
+    EXPECT_DOUBLE_EQ(material.get_attr("mtoon-rim-mix").asFloat(),.3);
+    EXPECT_DOUBLE_EQ(material.get_attr("mtoon-rim-power").asFloat(),2);
+    EXPECT_DOUBLE_EQ(material.get_attr("mtoon-rim-lift").asFloat(),.1);
+    EXPECT_FALSE(material.get_attr("mtoon-rim-texture").isNull());
+    EXPECT_STREQ(material.get_attr("mtoon-matcap").cstring(),"#ff00ff");
+    EXPECT_FALSE(material.get_attr("mtoon-matcap-texture").isNull());
+    EXPECT_STREQ(material.get_attr("mtoon-outline-mode").cstring(),"world");
+    EXPECT_DOUBLE_EQ(material.get_attr("mtoon-outline-width").asFloat(),.2);
+    EXPECT_DOUBLE_EQ(material.get_attr("mtoon-outline-mix").asFloat(),.5);
+    EXPECT_STREQ(material.get_attr("mtoon-outline").cstring(),"#ff0000");
+    EXPECT_FALSE(material.get_attr("mtoon-outline-texture").isNull());
+    EXPECT_FALSE(material.get_attr("mtoon-uv-mask-texture").isNull());
+    EXPECT_DOUBLE_EQ(material.get_attr("mtoon-uv-scroll-x").asFloat(),.2);
+    EXPECT_DOUBLE_EQ(material.get_attr("mtoon-uv-scroll-y").asFloat(),-.3);
+    EXPECT_DOUBLE_EQ(material.get_attr("mtoon-uv-rotation").asFloat(),.4);
+    EXPECT_TRUE(material.get_attr("mtoon-zwrite").asBool());
+    EXPECT_DOUBLE_EQ(material.get_attr("mtoon-queue").asFloat(),3);
     StrBuf* output=strbuf_new();const char* error=nullptr;
     EXPECT_FALSE(format_gltf_bytes(input->root,true,output,&error));ASSERT_NE(error,nullptr);
     EXPECT_NE(strstr(error,"MToon"),nullptr);strbuf_free(output);
     const ModelMutation cases[]={{"\"specVersion\":\"1.0\"","\"specVersion\":\"2.0\""},
         {"\"shadingToonyFactor\":0.7","\"shadingToonyFactor\":1.1"},
-        {"\"shadeColorFactor\":[1,0,0]","\"shadeColorFactor\":[1,0]"}};
+        {"\"shadeColorFactor\":[1,0,0]","\"shadeColorFactor\":[1,0]"},
+        {"\"rimLightingMixFactor\":0.3","\"rimLightingMixFactor\":1.3"},
+        {"\"parametricRimFresnelPowerFactor\":2","\"parametricRimFresnelPowerFactor\":-1"},
+        {"\"outlineWidthMode\":\"worldCoordinates\"","\"outlineWidthMode\":\"other\""},
+        {"\"outlineWidthMode\":\"worldCoordinates\"","\"outlineWidthMode\":1"},
+        {"\"outlineWidthFactor\":0.2","\"outlineWidthFactor\":-1"},
+        {"\"outlineLightingMixFactor\":0.5","\"outlineLightingMixFactor\":2"},
+        {"\"uvAnimationScrollXSpeedFactor\":0.2","\"uvAnimationScrollXSpeedFactor\":\"bad\""},
+        {"\"renderQueueOffsetNumber\":3","\"renderQueueOffsetNumber\":-1"},
+        {"\"transparentWithZWrite\":true","\"transparentWithZWrite\":\"true\""},
+        {"\"alphaMode\":\"BLEND\"","\"alphaMode\":\"OPAQUE\""}};
     invalid_mutations(source,cases);
+}
+
+TEST_F(ModelInputTest, MToonMatcapDoesNotRequireMeshUvCoordinates) {
+    const char* source = R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+        "buffers":[{"byteLength":36,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}],
+        "bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],
+        "images":[{"uri":"data:image/png;base64,AAAA"}],"textures":[{"source":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],
+        "extensionsUsed":["VRMC_materials_mtoon"],"materials":[{"extensions":{"VRMC_materials_mtoon":
+        {"specVersion":"1.0","matcapTexture":{"index":0,"texCoord":1}}}}]})";
+    Input* input=parse(source,"scene3d-asset","matcap.gltf");ASSERT_NE(input,nullptr);
+    ASSERT_FALSE(input->parse_failed)<<input->parse_error_message;
+    lam::ArrayList<ElementReader> materials;model_elements(ElementReader(input->root),"material",&materials);
+    ASSERT_GE(materials.size(),1u);EXPECT_FALSE(materials[0].get_attr("mtoon-matcap-texture").isNull());
+    EXPECT_STREQ(materials[0].get_attr("mtoon-matcap").cstring(),"#ffffff");
 }
