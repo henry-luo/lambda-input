@@ -8,13 +8,15 @@ struct SecurityIOClient;
 struct Input;
 struct Item;
 
-// The native MathML and AsciiMath readers are separate from TeX math.
-static inline bool input_math_is_tex(const char* type, const char* flavor) {
-    if (!type) return false;
+// mathml remains native XML; other math notations need the Script host.
+static inline const char* input_math_script_format(const char* type, const char* flavor) {
+    if (!type) return NULL;
     const char* selected = !strcmp(type, "math") ? flavor :
         !strncmp(type, "math-", 5) ? type + 5 : NULL;
-    if (strcmp(type, "math") && strncmp(type, "math-", 5)) return false;
-    return !selected || (strcmp(selected, "ascii") && strcmp(selected, "asciimath") && strcmp(selected, "mathml"));
+    if (strcmp(type, "math") && strncmp(type, "math-", 5)) return NULL;
+    if (selected && !strcmp(selected, "mathml")) return NULL;
+    if (selected && (!strcmp(selected, "ascii") || !strcmp(selected, "asciimath"))) return "math-ascii";
+    return "math";
 }
 
 typedef struct InputScriptParser {

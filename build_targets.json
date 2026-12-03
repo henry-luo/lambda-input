@@ -141,7 +141,6 @@
         "lambda/input/rdb_query.cpp",
         "lambda/input/source_tracker.cpp",
         "lambda/input/input-context.cpp",
-        "lambda/input/input-latex-scanner.c",
         "lambda/input/pdf_decompress.cpp",
         "lambda/input/css/css_tokenizer.cpp",
         "lambda/input/css/css_properties.cpp",

@@ -106,19 +106,6 @@ void parse_ics(Input* input, const char* ics_string);
 
 void parse_jsx(Input* input, const char* jsx_string);
 
-// ── Math (C++ linkage) ─────────────────────────────────────────────
-
-void parse_math(Input* input, const char* math_string, const char* flavor);
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-Item parse_math_direct_to_ast(Input* input, const char* math_source, size_t math_len,
-                              const char* flavor);
-#ifdef __cplusplus
-}
-#endif
-
 // ── Markup (C linkage — called from MIR JIT) ───────────────────────
 
 #ifdef __cplusplus

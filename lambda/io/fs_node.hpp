@@ -16,12 +16,12 @@ struct InputScriptParser;
 // Resolve a parser per call so an archive never retains a runtime pointer.
 typedef bool (*FsScriptParserProvider)(InputScriptParser* parser);
 extern thread_local FsScriptParserProvider fs_script_parser_provider;
-// A runtime may adopt a captured TeX parse into the archive's Input on this thread.
+// a runtime may adopt a captured document or math parse into the archive's Input.
 typedef bool (*FsCapturedTexParser)(Input* owner, Item source, const char* type, Item* result);
 extern thread_local FsCapturedTexParser fs_captured_tex_parser;
 Item fs_node_input(Item node, String* type, String* flavor,
     const InputScriptParser* script_parser = nullptr);
-// Deferred TeX source is Input-owned; the format name is static.
+// deferred Script source is Input-owned; the format name is static.
 Item fs_node_input_deferred(Item node, String* type, String* flavor,
     const InputScriptParser* script_parser, const char** deferred_tex_type);
 Archive* fs_node_archive(Item node);

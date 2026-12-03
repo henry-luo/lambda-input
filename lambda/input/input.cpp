@@ -2497,7 +2497,8 @@ extern "C" Input* input_from_source_n_with_deferred_tex(const char* source,
     log_debug("input_from_source: effective_type='%s'", effective_type ? effective_type : "null");
 
     Input* input = NULL;
-    bool defer_math = deferred_tex_type && input_math_is_tex(effective_type, flavor ? flavor->chars : nullptr);
+    const char* script_math = input_math_script_format(effective_type, flavor ? flavor->chars : nullptr);
+    bool defer_math = deferred_tex_type && script_math;
     bool defer_tex = deferred_tex_type && effective_type &&
         (!strcmp(effective_type, "tex") || !strcmp(effective_type, "latex") ||
          !strcmp(effective_type, "latex-ts"));
@@ -2527,7 +2528,7 @@ extern "C" Input* input_from_source_n_with_deferred_tex(const char* source,
         if (!str) input->parse_failed = true;
         else if (defer_tex || defer_math) {
             // The source is Input-owned; the host must copy it before invoking Script.
-            *deferred_tex_type = defer_math ? "math" : !strcmp(effective_type, "tex") ? "tex" : "latex";
+            *deferred_tex_type = defer_math ? script_math : !strcmp(effective_type, "tex") ? "tex" : "latex";
         }
     }
     else {
@@ -2642,20 +2643,22 @@ extern "C" Input* input_from_source_n_with_deferred_tex(const char* source,
 
 #endif
 #if !defined(LAMBDA_NO_LATEX) && !defined(LAMBDA_NO_MATH_INPUT)
-        else if (input_math_is_tex(effective_type, flavor ? flavor->chars : nullptr)) {
+        else if (script_math && !strcmp(script_math, "math-ascii") && options && options->script_parser) {
+            // a native client can supply a synchronous Script parser provider.
+            input_read_script(input, script_math, nullptr, source, source_len);
+        }
+        else if (script_math) {
             input->parse_failed = true;
-            input->parse_error_message = pool_strdup(input->pool, "TeX math requires a Lambda runtime host");
+            input->parse_error_message = pool_strdup(input->pool, !strcmp(script_math, "math-ascii")
+                ? "AsciiMath requires a Lambda runtime host" : "TeX math requires a Lambda runtime host");
             input->root = ItemError;
         }
-        else if (strcmp(effective_type, "math") == 0) {
-            const char* math_flavor = (flavor) ? flavor->chars : "latex";
-            // Both ASCII and LaTeX math use the direct cursor parser.
-            if (input_admit_c_string_source(input, source, source_len)) parse_math(input, source, math_flavor);
-        }
-        else if (strncmp(effective_type, "math-", 5) == 0) {
-            // Handle compound math formats like "math-ascii", "math-latex", etc.
-            const char* math_flavor = effective_type + 5; // Skip "math-" prefix
-            if (input_admit_c_string_source(input, source, source_len)) parse_math(input, source, math_flavor);
+        else if (!strcmp(effective_type, "math") || !strcmp(effective_type, "math-mathml")) {
+            // mathml uses the XML reader; Script math was handled above.
+            if (input_admit_c_string_source(input, source, source_len)) {
+                Element* root = parse_mathml_document(input, source);
+                input->root = root ? Item{.element = root} : ItemError;
+            }
         }
 
 #endif
