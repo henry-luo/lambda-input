@@ -4,6 +4,7 @@
 #include "../core/mark_reader.hpp"
 #include "lib/arraylist.hpp"
 #include "lib/scene3d_animation.h"
+#include "lib/scene3d_drawable.h"
 #include <math.h>
 
 namespace lambda {
@@ -77,8 +78,10 @@ const char* meshopt_decode(uint8_t* out, size_t count, size_t stride, const uint
     const char* mode, const char* filter);
 Item asset_color(SceneAsset& asset, const double* color);
 // one per-vertex geometry stream (positions first) of a static mesh under construction
-static constexpr unsigned ASSET_COLUMN_COUNT = 8; // positions, normals, uv0, colors, joints, weights, tangents, uv1
-struct AssetColumn { const char* name = nullptr; unsigned width = 0; lam::ArrayList<double> values; };
+// positions, normals, uv0, colors, joints, weights, tangents, uv1, then up to six shader attributes (SH9)
+static constexpr unsigned ASSET_COLUMN_COUNT = 8 + SCENE3D_SHADER_INPUT_LIMIT;
+// an `attribute` column goes in the geometry's `attributes` map under its name instead of a geometry field
+struct AssetColumn { const char* name = nullptr; unsigned width = 0; lam::ArrayList<double> values; bool attribute = false; };
 // writes each named column, optionally gathering only the listed source vertices
 void asset_geometry_columns(SceneAsset& asset, Item geometry, AssetColumn* columns, const lam::ArrayList<unsigned>* vertices = nullptr);
 bool asset_face_normal(const lam::ArrayList<double>& points, unsigned p, unsigned q, unsigned r, double* normal);

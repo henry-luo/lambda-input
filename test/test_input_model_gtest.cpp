@@ -372,15 +372,16 @@ TEST_F(ModelInputTest, SceneAssetRemoteDependencyRequiresNetworkAuthority) {
 static void glb_test_word(StrBuf* out,uint32_t word) {
     for(unsigned i=0;i<4;i++) strbuf_append_char(out,(char)(word>>(i*8)));
 }
-static StrBuf* glb_test_model(unsigned vertices) {
+// `uv_key` names the second attribute, an interleaved float VEC2 holding (0.25, 0.75) at every vertex
+static StrBuf* glb_test_model(unsigned vertices,const char* uv_key="TEXCOORD_0") {
     StrBuf* json=strbuf_new();
     strbuf_append_format(json,R"({"asset":{"version":"2.0"},"buffers":[{"byteLength":%u}],
         "bufferViews":[{"buffer":0,"byteLength":%u,"byteStride":20}],
         "accessors":[{"bufferView":0,"componentType":5126,"count":%u,"type":"VEC3"},
         {"bufferView":0,"byteOffset":12,"componentType":5126,"count":%u,"type":"VEC2"}],
-        "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1}}]}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0,"%s":1}}]}],
         "nodes":[{"mesh":0}],"extras":{"author":"fixture"},
-        "extensions":{"TEST_unknown":{"note":"retained"}}})",vertices*20,vertices*20,vertices,vertices);
+        "extensions":{"TEST_unknown":{"note":"retained"}}})",vertices*20,vertices*20,vertices,vertices,uv_key);
     while(json->length%4) strbuf_append_char(json,' ');
     StrBuf* glb=strbuf_new();strbuf_append_str(glb,"glTF");glb_test_word(glb,2);
     glb_test_word(glb,28+json->length+vertices*20);glb_test_word(glb,json->length);glb_test_word(glb,0x4e4f534a);
@@ -582,6 +583,51 @@ TEST_F(ModelInputTest, SceneAssetGlbRejectsCorruptContainers) {
         ASSERT_NE(input,nullptr);EXPECT_TRUE(input->parse_failed);
     }
     strbuf_free(glb);
+}
+
+// SH9: a static primitive's `_NAME` attribute becomes the shader stream NAME, without the UV flip
+TEST_F(ModelInputTest, SceneAssetKeepsApplicationAttributesAsShaderStreams) {
+    StrBuf* glb=glb_test_model(3,"_glowUV");
+    Input* input=parse(glb->str,"scene3d-asset","attribute.glb",glb->length);
+    strbuf_free(glb);ASSERT_NE(input,nullptr);ASSERT_FALSE(input->parse_failed)<<input->parse_error_message;
+    // the glTF writer restores the `_glowUV` semantic, so both export forms read back the same stream
+    static_roundtrips(input,[](Input* model) {
+        // a re-imported node keeps its primitive group, so the geometry sits deeper than in the GLB
+        ElementReader geometry=ElementReader(model->root);
+        while(geometry.isValid()&&strcmp(geometry.tagName(),"geometry")) {
+            ElementReader next;
+            for(int64_t i=0;i<geometry.childCount()&&!next.isValid();i++)
+                if(geometry.childAt(i).isElement()&&strcmp(geometry.childAt(i).asElement().tagName(),"resources"))
+                    next=geometry.childAt(i).asElement();
+            geometry=next;
+        }
+        ASSERT_TRUE(geometry.isValid());
+        EXPECT_TRUE(geometry.get_attr("uvs").isNull());
+        auto glow=geometry.get_attr("attributes").asMap().get("glowUV").asArray();ASSERT_EQ(glow.length(),6);
+        EXPECT_DOUBLE_EQ(glow.get(0).asFloat(),0.25);EXPECT_DOUBLE_EQ(glow.get(5).asFloat(),0.75);
+    });
+    ElementReader geometry;
+    // a name that is no GLSL identifier stays ignored, as every application attribute was before
+    glb=glb_test_model(3,"_glow-uv");
+    input=parse(glb->str,"scene3d-asset","ignored.glb",glb->length);
+    strbuf_free(glb);ASSERT_NE(input,nullptr);ASSERT_FALSE(input->parse_failed)<<input->parse_error_message;
+    geometry=ElementReader(input->root).findChildElement("group").findChildElement("group")
+        .findChildElement("mesh").findChildElement("geometry");
+    EXPECT_TRUE(geometry.get_attr("attributes").isNull());
+}
+
+TEST_F(ModelInputTest, SceneAssetPartitionsApplicationAttributesWithTheirVertices) {
+    const unsigned vertices=262146;StrBuf* glb=glb_test_model(vertices,"_glowUV");
+    Input* input=parse(glb->str,"scene3d-asset","large-attribute.glb",glb->length);
+    strbuf_free(glb);ASSERT_NE(input,nullptr);ASSERT_FALSE(input->parse_failed)<<input->parse_error_message;
+    auto group=ElementReader(input->root).findChildElement("group").findChildElement("group");
+    ASSERT_EQ(group.childCount(),2);
+    for(int64_t i=0;i<group.childCount();i++) {
+        auto geometry=group.childAt(i).asElement().findChildElement("geometry");
+        auto positions=geometry.get_attr("positions").asArray();
+        auto glow=geometry.get_attr("attributes").asMap().get("glowUV").asArray();
+        EXPECT_EQ(glow.length(),positions.length()/3*2);EXPECT_DOUBLE_EQ(glow.get(glow.length()-1).asFloat(),0.75);
+    }
 }
 
 TEST_F(ModelInputTest, SceneAssetDropsZeroAreaFacesAndTheirOrphanedVertices) {

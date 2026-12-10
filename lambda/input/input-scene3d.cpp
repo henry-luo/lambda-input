@@ -89,6 +89,8 @@ void asset_geometry_columns(SceneAsset& a,Item geometry,AssetColumn* columns,con
             a.attr(geometry, "__lambda_thumbnail_bounds", a.array(bounds, 6));
         }
     }
+    Item streams[ASSET_COLUMN_COUNT] = {};
+    bool attributes = false;
     for(unsigned k=0;k<ASSET_COLUMN_COUNT;k++) if(columns[k].name) {
         auto& column=columns[k];
         // packed lanes avoid boxing each component and retaining old array buffers in the arena.
@@ -103,8 +105,14 @@ void asset_geometry_columns(SceneAsset& a,Item geometry,AssetColumn* columns,con
                 destination += column.width;
             }
         }
-        a.attr(geometry, column.name, stream);
+        if (column.attribute) {streams[k] = stream; attributes = true;}
+        else a.attr(geometry, column.name, stream);
     }
+    if (!attributes) return;
+    MapBuilder map = a.ctx.builder.map();
+    for (unsigned k = 0; k < ASSET_COLUMN_COUNT; k++)
+        if (columns[k].name && columns[k].attribute) map.put(columns[k].name, streams[k]);
+    a.attr(geometry, "attributes", map.final());
 }
 bool asset_face_normal(const lam::ArrayList<double>& points,unsigned p,unsigned q,unsigned r,double* normal) {
     double u[3],v[3];for(unsigned axis=0;axis<3;axis++) {u[axis]=points[q*3+axis]-points[p*3+axis];v[axis]=points[r*3+axis]-points[p*3+axis];}

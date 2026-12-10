@@ -5,6 +5,7 @@
 #include "lib/scene3d_material.h"
 #include "lib/scene3d_drawable.h"
 #include "lib/scene3d_animation.h"
+#include <ctype.h>
 #include <float.h>
 
 namespace lambda {
@@ -161,6 +162,30 @@ struct Gltf {
         // KHR_mesh_quantization uses the existing accessor decoder and node/skin transforms.
         return quantization&&((asset_is(key,"POSITION")&&(signed_type||(!morph&&unsigned_type)))||
             (asset_is(key,"NORMAL")&&signed_type&&normalized));
+    }
+    // glTF 2.0 §3.7.2.1 application-specific `_NAME` attributes become shader attributes NAME (SH9); the
+    // glTF writer restores the underscore. Skin and morph lanes take the same shader locations, so only static
+    // triangle primitives carry them; elsewhere, past six, or as matrices they stay ignored, as before.
+    bool application_attributes(ItemReader attributes,size_t vertices,bool admitted,AssetColumn* columns) {
+        unsigned used=0;MapReader map=attributes.asMap();auto entries=map.entries();const char* key;ItemReader index;
+        while(entries.next(&key,&index)) {
+            if(key[0]!='_') continue;
+            char name[24];size_t length=strlen(key+1);
+            bool valid=length>0&&length<sizeof(name)-1&&!isdigit((unsigned char)key[1]);
+            for(size_t i=0;valid&&i<length;i++) {
+                unsigned char c=(unsigned char)key[1+i];valid=isalnum(c)||c=='_';name[i]=(char)c;
+            }
+            unsigned c=0,ct=0;lam::ArrayList<double> data;
+            if(admitted&&valid&&used<SCENE3D_SHADER_INPUT_LIMIT&&!accessor(integer(attributes,key),data,&c,&ct)) return false;
+            if(!admitted||!valid||used==SCENE3D_SHADER_INPUT_LIMIT||c>4) {
+                a.ctx.addWarning("scene3d asset: application-specific vertex attribute %s is ignored",key);continue;
+            }
+            if(data.size()!=vertices*c) return fail("vertex attribute size mismatch");
+            name[length]=0;auto& column=columns[8+used++];
+            column.name=a.ctx.builder.createName(name)->chars;column.width=c;column.attribute=true;
+            column.values=static_cast<lam::ArrayList<double>&&>(data);
+        }
+        return true;
     }
     bool components(ItemReader attributes,const char* key,unsigned expected,lam::ArrayList<double>& values,bool morph=false) {
         unsigned count,ct;if(!accessor(integer(attributes,key),values,&count,&ct)) return false;
@@ -591,6 +616,7 @@ struct Gltf {
             columns[k+1].values=static_cast<lam::ArrayList<double>&&>(data);
         }
         if(si>=0) {if(!has_joints) return fail("skinned primitive lacks joint weights");a.attr(out,"skeleton",a.id("skeleton",si));}
+        if(!application_attributes(attributes,vertices,!drawable&&si<0&&!asset_count(asset_field(primitive,"targets")),columns)) return false;
         lam::ArrayList<double> indices;int ii=integer(primitive,"indices");
         if(ii>=0) {unsigned c,ct;if(!accessor(ii,indices,&c,&ct)||c!=1||asset_field(object("accessors",ii),"normalized").asBool()||(ct!=5121&&ct!=5123&&ct!=5125)) return fail("invalid index accessor");}
         else for(size_t i=0;i<vertices;i++) indices.append(i);

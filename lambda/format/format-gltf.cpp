@@ -121,6 +121,9 @@ struct GltfGeometry {
     const void* element; int position, normal, uv, color, indices, tangent, uv1;
     unsigned morph_count, morph_offset;
     int joints, weights; unsigned max_joint; int topology;
+    // SH9: shader attributes, written back as application-specific `_NAME` semantics
+    unsigned attribute_count = 0; int attributes[SCENE3D_SHADER_INPUT_LIMIT] = {};
+    const char* attribute_names[SCENE3D_SHADER_INPUT_LIMIT] = {};
 };
 struct GltfNodeId { const char* id; int index; bool matrix; unsigned morph_count; };
 struct GltfAnimationTarget { int node; const char* property; };
@@ -188,8 +191,9 @@ struct GltfExport {
         for (unsigned i = 0; i < count; i++) if (!scalar(value.asArray().get(i), &out[i])) return fail("scene vector component is not numeric");
         return true;
     }
-    bool stream(ElementReader e, const char* key, lam::ArrayList<double>& out) {
-        ItemReader value = e.get_attr(key); out.clear();
+    bool stream(ElementReader e, const char* key, lam::ArrayList<double>& out) { return stream(e.get_attr(key), out); }
+    bool stream(ItemReader value, lam::ArrayList<double>& out) {
+        out.clear();
         if (value.isNull()) return true;
         if (!value.isArray()) return fail("geometry stream is not an array");
         ArrayReader array = value.asArray();
@@ -332,6 +336,26 @@ struct GltfExport {
         if (uvs1.size()) g.uv1 = floats(uvs1, 2, "VEC2");
         if (colors.size()) g.color = floats(colors, color_width, color_width==4?"VEC4":"VEC3");
         if (tangents.size()) g.tangent = floats(tangents, 4, "VEC4");
+        ItemReader attributes = e.get_attr("attributes");
+        if (!attributes.isNull()) {
+            if (!attributes.isMap() || !type || strcmp(type, "buffer") || topology != SCENE_TRIANGLES ||
+                attributes.asMap().size() > SCENE3D_SHADER_INPUT_LIMIT)
+                return fail("geometry attributes need a triangle buffer geometry and at most 6 streams");
+            static const char* widths[] = {"SCALAR", "VEC2", "VEC3", "VEC4"};
+            MapReader map = attributes.asMap(); auto entries = map.entries(); const char* name; ItemReader value;
+            size_t vertices = positions.size() / 3;
+            while (entries.next(&name, &value)) {
+                lam::ArrayList<double> values; lam::ArrayList<float> encoded;
+                if (!stream(value, values) || !float_stream(values, encoded)) return false;
+                size_t width = vertices ? values.size() / vertices : 0;
+                bool identifier = *name && !isdigit((unsigned char)*name);
+                for (const char* c = name; identifier && *c; c++) identifier = isalnum((unsigned char)*c) || *c == '_';
+                if (!identifier || width < 1 || width > 4 || values.size() != width * vertices)
+                    return fail("a geometry attribute needs 1 to 4 numbers per vertex under a GLSL name");
+                g.attributes[g.attribute_count] = floats(encoded, (unsigned)width, widths[width - 1]);
+                g.attribute_names[g.attribute_count++] = name;
+            }
+        }
         lam::ArrayList<double> joint_values,weight_values;
         if(!stream(e,"skin-indices",joint_values)||!stream(e,"skin-weights",weight_values)) return false;
         if(!e.get_attr("skin-indices").isNull() || !e.get_attr("skin-weights").isNull()) {
@@ -583,6 +607,8 @@ struct GltfExport {
         if (g.color >= 0) strbuf_append_format(out, ",\"COLOR_0\":%d", g.color);
         if (g.tangent >= 0) strbuf_append_format(out, ",\"TANGENT\":%d", g.tangent);
         if (g.joints >= 0) strbuf_append_format(out, ",\"JOINTS_0\":%d,\"WEIGHTS_0\":%d", g.joints,g.weights);
+        for (unsigned i = 0; i < g.attribute_count; i++)
+            strbuf_append_format(out, ",\"_%s\":%d", g.attribute_names[i], g.attributes[i]);
         strbuf_append_char(out, '}');
         if (g.indices >= 0) strbuf_append_format(out, ",\"indices\":%d", g.indices);
         strbuf_append_format(out, ",\"material\":%d", material_index);
