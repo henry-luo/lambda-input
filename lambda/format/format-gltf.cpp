@@ -116,6 +116,7 @@ const char* PART_NAMES[PART_COUNT] = {"bufferViews", "accessors", "meshes", "mat
 
 struct GltfDefinition { const char* id; const char* tag; const void* element; };
 struct GltfCache { const void* first; const void* second; int index; };
+struct GltfImage { const char* source; int index; };
 struct GltfMeshCache { const void* first; const void* second; int topology, index; };
 struct GltfGeometry {
     const void* element; int position, normal, uv, color, indices, tangent, uv1;
@@ -137,6 +138,7 @@ struct GltfExport {
     lam::ArrayList<StrBuf*> nodes;               // node JSON by index, filled after children
     lam::ArrayList<GltfDefinition> definitions;
     lam::ArrayList<GltfCache> materials, textures;
+    lam::ArrayList<GltfImage> images;
     lam::ArrayList<GltfMeshCache> meshes;
     lam::ArrayList<GltfGeometry> geometries;
     lam::ArrayList<int> morph_position_accessors, morph_normal_accessors;
@@ -411,10 +413,10 @@ struct GltfExport {
         }
         geometries.append(g); *out = g; return true;
     }
-    int texture(ElementReader e) {
-        for (auto& t : textures) if (t.first == e.element()) return t.index;
-        const char* source = text(e, "src");
-        if (!source || !*source) { fail("texture requires a source"); return -1; }
+    int image_for_source(const char* source) {
+        for (const auto& image : images) {
+            if (image.source == source || !strcmp(image.source, source)) return image.index;
+        }
         int image; StrBuf* im = begin(IMAGES, &image);
         if (binary_output && is_data_uri(source)) {
             char mime[128]; size_t length = 0;
@@ -428,6 +430,15 @@ struct GltfExport {
             } else { strbuf_append_str(im, "{\"uri\":"); string(im, source); strbuf_append_char(im, '}'); }
             mem_free(bytes);
         } else { strbuf_append_str(im, "{\"uri\":"); string(im, source); strbuf_append_char(im, '}'); }
+        if (!images.append({source, image})) { fail("texture image cache allocation failed"); return -1; }
+        return image;
+    }
+    int texture(ElementReader e) {
+        for (auto& t : textures) if (t.first == e.element()) return t.index;
+        const char* source = text(e, "src");
+        if (!source || !*source) { fail("texture requires a source"); return -1; }
+        const int image = image_for_source(source);
+        if (image < 0) return -1;
         const char* keys[] = {"wrapS", "wrapT", "minFilter", "magFilter"}; const char* attrs[] = {"wrap-s", "wrap-t", "min-filter", "mag-filter"};
         int sampler = -1; StrBuf* fields = strbuf_new();
         for (unsigned k = 0; k < 4; k++) {

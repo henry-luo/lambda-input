@@ -7,6 +7,7 @@
 #include "lib/image.h"
 #include "lib/file.h"
 #include "lib/log.h"
+#include "lib/polygon_tessellation.hpp"
 
 namespace lambda {
 const char* SceneAsset::absolute(const char* source, Url* base) {
@@ -158,46 +159,8 @@ void asset_static_chunks(SceneAsset& a,Item parent,Item material,AssetColumn* co
     }
     flush();
 }
-static double cross2(const double* a,const double* b,const double* c,unsigned x,unsigned y) {
-    return (b[x]-a[x])*(c[y]-a[y])-(b[y]-a[y])*(c[x]-a[x]);
-}
 bool asset_triangulate(SceneAsset& asset,const double* p,size_t count,lam::ArrayList<unsigned>& triangles,double* out_normal) {
-    if(count<3||count>4096) return asset.fail("polygon corner limit exceeded");
-    double normal[3]={};
-    for(size_t i=0;i<count;i++) for(unsigned a=0;a<3;a++) {
-        unsigned b=(a+1)%3,c=(a+2)%3;const double* q=p+i*3;const double* r=p+((i+1)%count)*3;
-        normal[a]+=(q[b]-r[b])*(q[c]+r[c]);
-    }
-    unsigned axis=0;for(unsigned a=1;a<3;a++) if(fabs(normal[a])>fabs(normal[axis])) axis=a;
-    if(fabs(normal[axis])<1e-12) return asset.fail("degenerate polygon");
-    if(out_normal) {double length=hypot(hypot(normal[0],normal[1]),normal[2]);for(unsigned i=0;i<3;i++) out_normal[i]=normal[i]/length;}
-    unsigned x=(axis+1)%3,y=(axis+2)%3;double sign=normal[axis]>0?1:-1;
-    lam::ArrayList<unsigned> remaining;
-    for(unsigned i=0;i<count;i++) remaining.append(i);
-    // ear clipping preserves winding and handles concave OBJ/A3D polygons.
-    while(remaining.size()>3) {
-        bool clipped=false;
-        for(size_t k=0;k<remaining.size();k++) {
-            unsigned a=remaining[(k+remaining.size()-1)%remaining.size()],b=remaining[k],c=remaining[(k+1)%remaining.size()];
-            if(sign*cross2(p+a*3,p+b*3,p+c*3,x,y)<=1e-12) continue;
-            bool inside=false;
-            for(unsigned v:remaining) if(v!=a&&v!=b&&v!=c&&
-                sign*cross2(p+a*3,p+b*3,p+v*3,x,y)>=-1e-12&&
-                sign*cross2(p+b*3,p+c*3,p+v*3,x,y)>=-1e-12&&
-                sign*cross2(p+c*3,p+a*3,p+v*3,x,y)>=-1e-12) {inside=true;break;}
-            if(inside) continue;
-            triangles.append(a);triangles.append(b);triangles.append(c);remaining.remove(k);clipped=true;break;
-        }
-        // a corner on a straight edge or repeating its neighbour adds no area but blocks the ears
-        // beside it (Blender n-gons carry them); dropping it lets clipping go on, while a truly
-        // non-simple polygon still finds no ear
-        for(size_t k=0;k<remaining.size()&&!clipped;k++) {
-            unsigned a=remaining[(k+remaining.size()-1)%remaining.size()],b=remaining[k],c=remaining[(k+1)%remaining.size()];
-            if(fabs(cross2(p+a*3,p+b*3,p+c*3,x,y))<=1e-12) {remaining.remove(k);clipped=true;}
-        }
-        if(!clipped) return asset.fail("polygon is non-simple or has repeated/collinear corners");
-    }
-    for(unsigned i:remaining) triangles.append(i);
+    if (const char* error = lam::tessellate_import_polygon(p,count,triangles,out_normal)) return asset.fail(error);
     return true;
 }
 struct WaveMaterial { const char* name; Item value; };

@@ -125,7 +125,7 @@ static Tvg_Paint build_shape_from_outline(GlyphOutline* outline, float scale,
 
     if (!glyf_visit_outline(outline, scale, -scale, offset_x, bmp_h - offset_y,
         font_tvg_outline_command, (void*)shape)) {
-        tvg_paint_del(shape);
+        tvg_paint_rel(shape);
         return NULL;
     }
 
