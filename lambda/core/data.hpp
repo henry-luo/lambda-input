@@ -75,7 +75,6 @@ typedef struct mpd_context_t mpd_context_t;
 #endif
 
 
-typedef struct Pack Pack;
 typedef struct mpd_context_t mpd_context_t;
 class Input;
 
@@ -1277,17 +1276,6 @@ static inline TypeGrammarRule* lambda_type_grammar_rule(Type* type) {
     return type && type->type_id == LMD_TYPE_TYPE && type->kind == TYPE_KIND_GRAMMAR_RULE
         ? (TypeGrammarRule*)type : NULL;
 }
-
-struct Pack {
-    size_t size;           // Current used size of the pack
-    size_t capacity;       // Total capacity of the pack
-    size_t committed_size; // Currently committed memory size - non-zero indicates virtual memory mode
-    void* data;            // Pointer to the allocated memory
-};
-Pack* pack_init(size_t initial_size);
-void* pack_alloc(Pack* pack, size_t size);
-void* pack_calloc(Pack* pack, size_t size);
-void pack_free(Pack* pack);
 
 extern Type TYPE_NULL;
 extern Type TYPE_UNDEFINED;  // JavaScript undefined
