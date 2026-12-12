@@ -4,6 +4,7 @@
 #include "../core/mark_reader.hpp"
 #include "lib/arena.h"
 #include "lib/arraylist.h"
+#include "lib/font/font.h"
 #include "lib/log.h"
 #include "lib/strbuf.h"
 #include <ctype.h>
@@ -96,6 +97,32 @@ static Token standard_name(int code) {
     if (code >= 32 && code <= 126) return literal(ascii[code - 32]);
     for (const auto& entry : upper) if (entry.code == code) return literal(entry.name);
     return literal(".notdef");
+}
+
+static Token win_ansi_name(int code) {
+    static const char* high[] = {
+        "Euro","bullet","quotesinglbase","florin","quotedblbase","ellipsis","dagger","daggerdbl",
+        "circumflex","perthousand","Scaron","guilsinglleft","OE","bullet","Zcaron","bullet",
+        "bullet","quoteleft","quoteright","quotedblleft","quotedblright","bullet","endash","emdash",
+        "tilde","trademark","scaron","guilsinglright","oe","bullet","zcaron","Ydieresis",
+        "space","exclamdown","cent","sterling","currency","yen","brokenbar","section",
+        "dieresis","copyright","ordfeminine","guillemotleft","logicalnot","hyphen","registered","macron",
+        "degree","plusminus","twosuperior","threesuperior","acute","mu","paragraph","periodcentered",
+        "cedilla","onesuperior","ordmasculine","guillemotright","onequarter","onehalf","threequarters","questiondown",
+        "Agrave","Aacute","Acircumflex","Atilde","Adieresis","Aring","AE","Ccedilla",
+        "Egrave","Eacute","Ecircumflex","Edieresis","Igrave","Iacute","Icircumflex","Idieresis",
+        "Eth","Ntilde","Ograve","Oacute","Ocircumflex","Otilde","Odieresis","multiply",
+        "Oslash","Ugrave","Uacute","Ucircumflex","Udieresis","Yacute","Thorn","germandbls",
+        "agrave","aacute","acircumflex","atilde","adieresis","aring","ae","ccedilla",
+        "egrave","eacute","ecircumflex","edieresis","igrave","iacute","icircumflex","idieresis",
+        "eth","ntilde","ograve","oacute","ocircumflex","otilde","odieresis","divide",
+        "oslash","ugrave","uacute","ucircumflex","udieresis","yacute","thorn","ydieresis"
+    };
+    if (code >= 128) return literal(high[code - 128]);
+    if (code == 127) return literal("bullet");
+    if (code == 96) return literal("grave");
+    if (code == 39) return literal("quotesingle");
+    return standard_name(code);
 }
 
 static void parse_clear(Font* font, Lexer lex) {
@@ -192,14 +219,18 @@ struct Outline {
     bool flexing, open;
 };
 
+static bool outline_point(StrBuf* path, double x, double y) {
+    if (!isfinite(x) || !isfinite(y) || fabs(x) > 1e9 || fabs(y) > 1e9) return false;
+    strbuf_append_format(path, "%.6g %.6g ", x, y);
+    return true;
+}
+
 static bool point(Outline* o, double x, double y) {
     const double* m = o->font->matrix;
     x += o->offset_x; y += o->offset_y;
     double px = 1000 * (m[0] * x + m[2] * y + m[4]);
     double py = 1000 * (m[1] * x + m[3] * y + m[5]);
-    if (!isfinite(px) || !isfinite(py) || fabs(px) > 1e9 || fabs(py) > 1e9) return false;
-    strbuf_append_format(o->path, "%.6g %.6g ", px, py);
-    return true;
+    return outline_point(o->path, px, py);
 }
 
 static void close_path(Outline* o) {
@@ -333,14 +364,16 @@ static bool execute(Outline* o, Program* p, int depth) {
     return false;
 }
 
-static bool apply_encoding(Font* font, Item encoding) {
+static bool apply_encoding(Token* names, Item encoding, bool require_base) {
     MapReader dict(encoding.get_safe_map());
     String* base = encoding.get_safe_string();
     if (!base) base = dict.get("BaseEncoding").item().get_safe_string();
     if (base) {
-        if (strcmp(base->chars, "StandardEncoding")) return false;
-        for (int i = 0; i < 256; i++) font->encoding[i] = standard_name(i);
-    }
+        Token (*name_for_code)(int) = !strcmp(base->chars, "StandardEncoding") ? standard_name
+            : !strcmp(base->chars, "WinAnsiEncoding") ? win_ansi_name : nullptr;
+        if (!name_for_code) return false;
+        for (int i = 0; i < 256; i++) names[i] = name_for_code(i);
+    } else if (require_base) return false;
     ArrayReader differences = dict.get("Differences").asArray();
     int code = -1;
     for (int64_t i = 0; i < differences.length(); i++) {
@@ -352,10 +385,26 @@ static bool apply_encoding(Font* font, Item encoding) {
         }
         else if (String* name = entry.item().get_safe_string()) {
             if (code < 0 || code >= 256) return false;
-            font->encoding[code++] = {(const uint8_t*)name->chars, name->len};
+            names[code++] = {(const uint8_t*)name->chars, name->len};
         } else return false;
     }
     return true;
+}
+
+static bool append_cff_command(void* context, FontPathCommand command, const float* args, int count) {
+    StrBuf* path = (StrBuf*)context;
+    const char operators[] = {'M', 'L', 'C', 'Z'};
+    strbuf_append_char(path, operators[command]);
+    for (int i = 0; i < count; i += 2)
+        if (!outline_point(path, args[i], -args[i + 1])) return false;
+    if (count == 0) strbuf_append_char(path, ' ');
+    return true;
+}
+
+static void put_outline(MarkBuilder& builder, MapBuilder& paths, int code, const StrBuf* path) {
+    char key[4];
+    snprintf(key, sizeof(key), "%d", code);
+    paths.put(builder.createString(key), {.item = s2it(builder.createString(path->str, path->length))});
 }
 
 } // namespace
@@ -379,7 +428,7 @@ Item pdf_type1_glyph_paths(Input* input, String* program, int clear_length, Item
     size_t skip = encrypted ? 4 : 0, len = encrypted ? clear.len - start : clear.len;
     Item result = ItemNull;
     if (private_data && len >= skip && parse_private(&font, {private_data + skip, len - skip, 0}) &&
-        apply_encoding(&font, encoding)) {
+        apply_encoding(font.encoding, encoding, false)) {
         MarkBuilder builder(input);
         MapBuilder paths = builder.map();
         StrBuf* path = strbuf_new();
@@ -393,8 +442,7 @@ Item pdf_type1_glyph_paths(Input* input, String* program, int clear_length, Item
                 log_warn("pdf_type1: unsupported or malformed glyph %.*s", (int)glyph->name.len, glyph->name.data);
                 continue;
             }
-            char key[4]; snprintf(key, sizeof(key), "%d", code);
-            paths.put(builder.createString(key), {.item = s2it(builder.createString(path->str, path->length))});
+            put_outline(builder, paths, code, path);
             decoded++;
         }
         if (decoded) result = paths.final();
@@ -403,4 +451,26 @@ Item pdf_type1_glyph_paths(Input* input, String* program, int clear_length, Item
     } else log_warn("pdf_type1: unsupported or malformed embedded font program/encoding");
     arraylist_free(font.glyphs); arena_destroy(font.arena);
     return result;
+}
+
+Item pdf_type1c_glyph_paths(Input* input, const char* program, size_t length, Item encoding) {
+    Token names[256] = {};
+    if (!apply_encoding(names, encoding, true)) return ItemNull;
+    FontCffFace* face = font_cff_face_create((const uint8_t*)program, length);
+    if (!face) return ItemNull;
+    MarkBuilder builder(input);
+    MapBuilder paths = builder.map();
+    StrBuf* path = strbuf_new();
+    int decoded = 0;
+    for (int code = 0; path && code < 256; code++) {
+        const Token& name = names[code];
+        strbuf_reset(path);
+        if (!font_cff_face_visit_path(face, (const char*)name.data, name.len, append_cff_command, path)) continue;
+        put_outline(builder, paths, code, path);
+        decoded++;
+    }
+    strbuf_free(path);
+    font_cff_face_destroy(face);
+    log_debug("pdf_type1c: decoded %d encoded glyph outlines", decoded);
+    return decoded ? paths.final() : ItemNull;
 }

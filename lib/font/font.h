@@ -209,6 +209,13 @@ bool font_visit_glyph_path(FontHandle* handle, uint32_t codepoint,
 bool font_visit_glyph_index_path(FontHandle* handle, uint32_t glyph_index,
     FontPathVisitFn visitor, void* context, struct Arena* arena);
 
+// PDF Type1C programs carry glyph names instead of an SFNT Unicode cmap.
+typedef struct FontCffFace FontCffFace;
+FontCffFace* font_cff_face_create(const uint8_t* data, size_t length);
+bool font_cff_face_visit_path(FontCffFace* face, const char* name, size_t name_length,
+    FontPathVisitFn visitor, void* context);
+void font_cff_face_destroy(FontCffFace* face);
+
 // glyph IDs belong to this exact face; positions/advances are CSS pixels, Y-down.
 // unsupported shaping or a foreign fallback face returns false before any visit.
 typedef void (*FontGlyphVisitFn)(void* context, uint32_t glyph_index,

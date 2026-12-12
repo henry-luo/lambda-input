@@ -1,5 +1,72 @@
 #include "font_internal.h"
 #include "font_glyf.h"
+#include "../mem.h"
+
+#ifdef __APPLE__
+#include <CoreText/CoreText.h>
+#include <CoreGraphics/CoreGraphics.h>
+
+struct FontCffFace {
+    CGFontRef named_face;
+    CTFontRef outline_face;
+};
+
+FontCffFace* font_cff_face_create(const uint8_t* data, size_t length) {
+    if (!data || length < 4 || data[0] != 1 || data[2] < 4 ||
+        data[2] > length || data[3] < 1 || data[3] > 4) return NULL;
+    // the caller holds the decompressed CFF bytes until the face is destroyed.
+    CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, data, length, NULL);
+    if (!provider) return NULL;
+    CGFontRef named_face = CGFontCreateWithDataProvider(provider);
+    CGDataProviderRelease(provider);
+    if (!named_face) return NULL;
+    CTFontRef outline_face = CTFontCreateWithGraphicsFont(named_face, 1000.0, NULL, NULL);
+    FontCffFace* result = outline_face ? mem_calloc(1, sizeof(FontCffFace), MEM_CAT_FONT) : NULL;
+    if (result) {
+        result->named_face = named_face;
+        result->outline_face = outline_face;
+    } else {
+        if (outline_face) CFRelease(outline_face);
+        CGFontRelease(named_face);
+    }
+    return result;
+}
+
+bool font_cff_face_visit_path(FontCffFace* face, const char* name, size_t name_length,
+        FontPathVisitFn visitor, void* context) {
+    if (!face || !name || !name_length || name_length > 127 || !visitor) return false;
+    CFStringRef key = CFStringCreateWithBytes(NULL, (const UInt8*)name, (CFIndex)name_length,
+        kCFStringEncodingASCII, false);
+    if (!key) return false;
+    CGGlyph glyph = CGFontGetGlyphWithGlyphName(face->named_face, key);
+    CFRelease(key);
+    if (!glyph || glyph >= CGFontGetNumberOfGlyphs(face->named_face)) return false;
+    if (font_rasterize_ct_visit_index_path(face->outline_face, glyph, visitor, context)) return true;
+    CGRect bounds = CTFontGetBoundingRectsForGlyphs(face->outline_face,
+        kCTFontOrientationHorizontal, &glyph, NULL, 1);
+    return CGRectIsEmpty(bounds) && !CGRectIsNull(bounds);
+}
+
+void font_cff_face_destroy(FontCffFace* face) {
+    if (!face) return;
+    CFRelease(face->outline_face);
+    CGFontRelease(face->named_face);
+    mem_free(face);
+}
+#else
+FontCffFace* font_cff_face_create(const uint8_t* data, size_t length) {
+    (void)data; (void)length;
+    return NULL;
+}
+
+bool font_cff_face_visit_path(FontCffFace* face, const char* name, size_t name_length,
+        FontPathVisitFn visitor, void* context) {
+    (void)face; (void)name; (void)name_length; (void)visitor; (void)context;
+    return false;
+}
+
+void font_cff_face_destroy(FontCffFace* face) { (void)face; }
+#endif
 
 typedef struct FontPathForwarder {
     FontPathVisitFn visitor;
