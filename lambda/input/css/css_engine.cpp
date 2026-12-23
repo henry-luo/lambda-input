@@ -2,7 +2,9 @@
 #include "css_value_parser.hpp"
 #include "css_parser.hpp"
 #include "css_style_node.hpp"
+#include "dom_element.hpp"
 #include "selector_matcher.hpp"
+#include "../../core/well_known_markup_names.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -28,6 +30,14 @@ bool css_import_rule_is_active(CssRule* rule, CssEngine* engine) {
         !css_evaluate_supports_condition(engine, rule->data.import_rule.supports)) return false;
     return !rule->data.import_rule.media ||
         css_evaluate_media_query(engine, rule->data.import_rule.media);
+}
+
+bool css_stylesheet_has_connected_owner(const CssStylesheet* sheet) {
+    if (!sheet) return false;
+    while (sheet->parent_stylesheet) sheet = sheet->parent_stylesheet;
+    DomElement* owner = sheet->owner_element;
+    return !dom_element_is_html_tag(owner, MARKUP_NAME_LINK) ||
+        (owner->doc == sheet->owner_document && dom_element_is_connected(owner));
 }
 
 
@@ -57,7 +67,7 @@ static bool css_visit_active_rules_in_rule(CssEngine* engine, CssRule* rule,
 
 static bool css_visit_active_rules_in_sheet(CssEngine* engine, CssStylesheet* sheet,
     CssActiveRuleVisitor visitor, void* context, size_t depth) {
-    if (!sheet || sheet->disabled || depth > 512 ||
+    if (!sheet || sheet->disabled || depth > 512 || !css_stylesheet_has_connected_owner(sheet) ||
         (sheet->media && !css_evaluate_media_query(engine, sheet->media))) return true;
     for (size_t i = 0; i < sheet->rule_count; i++)
         if (!css_visit_active_rules_in_rule(engine, sheet->rules[i], visitor, context, depth + 1))
@@ -300,7 +310,7 @@ static void css_query_element_rule(CssElementDeclarationQuery* query, CssRule* r
 
 static void css_query_element_sheet(CssElementDeclarationQuery* query, CssStylesheet* sheet,
                                      size_t depth) {
-    if (!sheet || sheet->disabled || depth > 512) return;
+    if (!sheet || sheet->disabled || depth > 512 || !css_stylesheet_has_connected_owner(sheet)) return;
     if (sheet->media && *sheet->media && query->engine &&
         !css_evaluate_media_query(query->engine, sheet->media)) return;
     for (size_t i = 0; i < sheet->imported_count; i++) {
@@ -400,7 +410,8 @@ const CssPropertyRegistration* css_find_property_registration(CssEngine* engine,
         if (!sheet) continue;
         key = hash_combine_u64(key, sheet->mutation_generation);
         key = hash_combine_u64(key, sheet->rule_count);
-        key = hash_combine_u64(key, sheet->disabled | (sheet->is_import_child << 1));
+        key = hash_combine_u64(key, sheet->disabled | (sheet->is_import_child << 1) |
+            (css_stylesheet_has_connected_owner(sheet) << 2));
         if (sheet->media) key = hash_combine_u64(key, css_condition_hash_bytes(sheet->media, strlen(sheet->media)));
     }
     if (engine && (!engine->property_registration_index_valid || engine->property_registration_key != key)) {

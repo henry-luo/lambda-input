@@ -725,13 +725,13 @@ extern "C" void dom_svg_invalidate_presentation(void* opaque) {
 DomElement* dom_parent_element(DomElement* element) {
     DomNode* parent_node = dom_source_parent(element);
     DomElement* parent = parent_node ? parent_node->as_element() : nullptr;
-    // style resolution asks for every element's parent; '#' rejects real tags first.
-    const char* parent_name = parent ? parent->tag_name() : nullptr;
-    if (parent_name && parent_name[0] == '#' && strcmp(parent_name, "#document-fragment") == 0 &&
-        parent->shadow_host_element()) {
+    // ordinary parents have no shadow host and need no tag name lookup.
+    DomElement* host = parent ? parent->shadow_host_element() : nullptr;
+    const char* name = host ? parent->tag_name() : nullptr;
+    if (name && name[0] == '#' && strcmp(name, "#document-fragment") == 0) {
         // CSS Shadow DOM: a shadow fragment inherits the host's computed style;
         // projected light-DOM nodes must not fall back to UA defaults.
-        return parent->shadow_host_element();
+        return host;
     }
     return parent;
 }
@@ -3176,10 +3176,17 @@ static bool dom_element_clear_inline_style_declarations(DomElement* element) {
     return dom_element_clear_custom_properties(element, CSS_CUSTOM_INLINE) || removed;
 }
 
+static void dom_element_reset_clean_checkedness(DomElement* element, const char* name) {
+    // The attribute supplies the default only while checkedness is clean.
+    if (element->has_input_checkedness() && !element->checked_dirty() &&
+        strcmp(name, "checked") == 0) element->clear_input_checkedness();
+}
+
 static void dom_element_attribute_did_set(DomElement* element,
                                           const char* lower_name,
-                                          StrView value, bool same_value) {
+                                          StrView value, bool same_value, bool added) {
     if (!element || !element->doc || !lower_name || !value.str) return;
+    if (added) dom_element_reset_clean_checkedness(element, lower_name);
     if (strcmp(lower_name, "id") == 0) {
         dom_element_release_cached_id(element);
         size_t length;
@@ -3207,6 +3214,7 @@ static void dom_element_attribute_did_set(DomElement* element,
 static void dom_element_attribute_did_remove(DomElement* element,
                                              const char* lower_name) {
     if (!element || !lower_name) return;
+    dom_element_reset_clean_checkedness(element, lower_name);
     if (strcmp(lower_name, "id") == 0) {
         dom_element_release_cached_id(element);
     } else if (strcmp(lower_name, "class") == 0) {
@@ -3661,7 +3669,7 @@ static bool dom_element_set_attribute_value(DomElement* element, const char* nam
         !dom_element_record_namespaced_attribute(element, uri, key, value)) return false;
     dom_attribute_nodes_did_set(element, key, value, uri);
     if (invalidate_style) {
-        if (!*uri) dom_element_attribute_did_set(element, key, value, same);
+        if (!*uri) dom_element_attribute_did_set(element, key, value, same, !previous.str);
         else { element->advance_style_version(); element->set_needs_style_recompute(true); }
     }
     return true;
@@ -3768,7 +3776,7 @@ bool dom_element_set_attribute_ns(DomElement* element,
     if (!dom_element_sync_attribute_mirror(element, name)) return false;
     if (!value.str) value.str = "";
     dom_attribute_nodes_did_set(element, name, value, uri);
-    if (!*uri) dom_element_attribute_did_set(element, name, value, same);
+    if (!*uri) dom_element_attribute_did_set(element, name, value, same, !previous.str);
     else { element->advance_style_version(); element->set_needs_style_recompute(true); }
     return true;
 }

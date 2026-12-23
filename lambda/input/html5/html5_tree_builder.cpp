@@ -1106,9 +1106,9 @@ static void html5_process_in_text_mode(Html5Parser* parser, Html5Token* token) {
         parser->ignore_next_lf = false;
         html5_flush_pending_text(parser);  // flush any buffered text
 
-        // Check for JSON-LD script: <script type="application/ld+json">
-        // Parse the embedded JSON content and replace the text child with parsed data
-        Element* current = html5_current_node(parser);
+        // Only structured HTML input replaces JSON-LD text with a data value.
+        // A live DOM needs the text node, including its original spelling.
+        Element* current = parser->decode_json_ld ? html5_current_node(parser) : nullptr;
         if (current) {
             const char* tag = ((TypeElmt*)current->type)->name.str;
             if (strcmp(tag, "script") == 0) {

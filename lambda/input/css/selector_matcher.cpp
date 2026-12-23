@@ -201,6 +201,15 @@ bool selector_element_is_open_disclosure(DomElement* element) {
         element->has_attribute("open");
 }
 
+bool dom_element_matches_checked(DomElement* element) {
+    if (!element) return false;
+    if (element->tag() == MARKUP_NAME_OPTION) return dom_option_is_selected(element);
+    if (element->tag() != MARKUP_NAME_INPUT) return false;
+    const char* type = element->get_attribute("type");
+    return type && (str_icmp_cstr(type, "checkbox") == 0 || str_icmp_cstr(type, "radio") == 0)
+        && element->input_checkedness();
+}
+
 static bool selector_matcher_get_pseudo_state(SelectorMatcher* matcher,
                                               DomElement* element,
                                               uint32_t pseudo_state) {
@@ -213,7 +222,7 @@ static bool selector_matcher_get_pseudo_state(SelectorMatcher* matcher,
         case PSEUDO_STATE_LINK:
             return element->has_attribute("href");
         case PSEUDO_STATE_CHECKED:
-            return element->has_attribute("checked");
+            return dom_element_matches_checked(element);
         case PSEUDO_STATE_DISABLED:
             return element->has_attribute("disabled");
         case PSEUDO_STATE_ENABLED:
@@ -572,10 +581,34 @@ static bool selector_matcher_matches_column(SelectorMatcher* matcher,
     return false;
 }
 
+static bool selector_matcher_matches_projection(SelectorMatcher* matcher,
+    CssSelector* selector, DomElement* element, DomElement* slot) {
+    int index = selector->compound_selector_count - 1;
+    CssCompoundSelector* compound = selector->compound_selectors[index];
+    if (!compound) return false;
+    DomElement* subject = slot;
+    // the selector prefix and its combinators select the slot, while the
+    // argument and any generated pseudo-element belong to the assigned leaf.
+    for (size_t i = 0; i < compound->simple_selector_count; i++) {
+        CssSimpleSelector* simple = compound->simple_selectors[i];
+        if (!simple) return false;
+        if (simple->type == CSS_SELECTOR_PSEUDO_SLOTTED && subject == slot) {
+            if (!selector_matcher_matches_is(matcher, simple->function_selectors,
+                    (int)simple->function_selector_count, element)) return false;
+            subject = element;
+        } else if (!selector_matcher_matches_simple(matcher, simple, subject)) {
+            return false;
+        }
+    }
+    return subject == element && (index == 0 ||
+        selector_matcher_matches_complex_relation(matcher, selector, index, slot));
+}
+
 bool selector_matcher_matches(SelectorMatcher* matcher,
                               CssSelector* selector,
                               DomElement* element,
-                              MatchResult* result) {
+                              MatchResult* result,
+                              DomElement* slot) {
     if (!matcher || !selector || !element) {
         return false;
     }
@@ -600,7 +633,9 @@ bool selector_matcher_matches(SelectorMatcher* matcher,
         return false;
     }
 
-    if (selector->compound_selector_count == 1) {
+    if (slot) {
+        local_result.matches = selector_matcher_matches_projection(matcher, selector, element, slot);
+    } else if (selector->compound_selector_count == 1) {
         // Simple case: single compound selector, no combinators
         local_result.matches = selector_matcher_matches_compound(
             matcher,
@@ -608,20 +643,15 @@ bool selector_matcher_matches(SelectorMatcher* matcher,
             element
         );
 
-        if (local_result.matches) {
-            local_result.specificity = selector->specificity;
-        }
     } else {
         // Complex selectors require backtracking across descendant relationships;
         // the nearest matching ancestor is not always the one satisfying the
         // next child or sibling combinator.
         local_result.matches = selector_matcher_matches_complex_at(
             matcher, selector, selector->compound_selector_count - 1, element);
-        if (local_result.matches) {
-            local_result.specificity = selector->specificity;
-        }
     }
 
+    if (local_result.matches) local_result.specificity = selector->specificity;
     if (result) {
         *result = local_result;
     }
@@ -730,57 +760,6 @@ DomElement* selector_matcher_find_first(SelectorMatcher* matcher,
 // ============================================================================
 // Selector Component Matching
 // ============================================================================
-
-static DomElement* selector_slotted_host(DomElement* element) {
-    if (!element || !element->parent || !element->parent->is_element()) return nullptr;
-
-    DomElement* parent = element->parent->as_element();
-    DomElement* host = parent->shadow_root_element();
-    if (!host) {
-        if (!parent->tag_name() || strcmp(parent->tag_name(), "#document-fragment") != 0) {
-            return nullptr;
-        }
-        host = parent->shadow_host_element();
-    }
-    if (!host || !host->shadow_root_element()) return nullptr;
-
-    // ::slotted() only represents direct light-DOM children of this host.
-    for (DomNode* child = host->first_child; child; child = child->next_sibling) {
-        if (child == element) return host;
-    }
-    return nullptr;
-}
-
-static bool selector_slotted_has_slot(DomNode* node, DomElement* element) {
-    if (!node || !element) return false;
-    if (node->is_element()) {
-        DomElement* candidate = node->as_element();
-        if (candidate->tag_name() && strcmp(candidate->tag_name(), "slot") == 0) {
-            const char* slot_name = candidate->get_attribute("name");
-            const char* assigned_name = element->get_attribute("slot");
-            if (!slot_name) slot_name = "";
-            if (!assigned_name) assigned_name = "";
-            if (strcmp(slot_name, assigned_name) == 0) return true;
-        }
-        for (DomNode* child = candidate->first_child; child; child = child->next_sibling) {
-            if (selector_slotted_has_slot(child, element)) return true;
-        }
-    }
-    return false;
-}
-
-static bool selector_matcher_matches_slotted(SelectorMatcher* matcher,
-                                             CssSimpleSelector* simple_selector,
-                                             DomElement* element) {
-    DomElement* host = selector_slotted_host(element);
-    if (!host || !selector_slotted_has_slot(host->shadow_root_element(), element)) {
-        return false;
-    }
-    return selector_matcher_matches_is(matcher,
-        simple_selector->function_selectors,
-        (int)simple_selector->function_selector_count,
-        element);
-}
 
 static bool selector_matcher_matches_nth_filtered(SelectorMatcher* matcher,
         const CssNthFormula* formula, DomElement* element, bool from_end,
@@ -953,7 +932,7 @@ bool selector_matcher_matches_simple(SelectorMatcher* matcher,
                 (int)simple_selector->function_selector_count,
                 element);
         case CSS_SELECTOR_PSEUDO_SLOTTED:
-            return selector_matcher_matches_slotted(matcher, simple_selector, element);
+            return false; // only the projected cascade supplies an originating slot.
         case CSS_SELECTOR_PSEUDO_HOST: {
             if (element != selector_shadow_host(matcher)) return false;
             if (!simple_selector->function_selector_count) return true;

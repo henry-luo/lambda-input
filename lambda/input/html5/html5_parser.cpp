@@ -356,6 +356,7 @@ Html5Parser* html5_parser_create(Pool* pool, Arena* arena, Input* input) {
 
     // flags
     parser->scripting_enabled = true;
+    parser->decode_json_ld = !input->ui_mode;
     parser->frameset_ok = true;
     parser->foster_parenting = false;
     parser->ignore_next_lf = false;

@@ -53,6 +53,9 @@ enum DomNodeFlag : uint8_t {
     DOM_NODE_FLAG_TEXT_SYMBOL = 1u << 0,
     DOM_NODE_FLAG_TEXT_OWNS_STRING = 1u << 1,
     DOM_NODE_FLAG_TEXT_REINSERTABLE = 1u << 2,
+    // Input elements use the first two text-only slots for live checkedness.
+    DOM_NODE_FLAG_INPUT_CHECKED_SET = 1u << 0,
+    DOM_NODE_FLAG_INPUT_CHECKED_VALUE = 1u << 1,
     DOM_NODE_FLAG_GC_BACKING = 1u << 3,
     DOM_NODE_FLAG_DETACHED_CANDIDATE = 1u << 7,
     DOM_NODE_FLAG_INLINE_STRING = 1u << 6, // allocation includes its original immutable String

@@ -107,6 +107,8 @@ typedef struct SelectorMatcher {
 
     // The stylesheet's source shadow tree, independent of :scope binding.
     DomElement* shadow_tree;
+    DomElement* projected_slot;      // Cascade context for matching ::slotted rules.
+    uint32_t encapsulation_order;
 
     // Dynamic pseudo-state resolution
     SelectorPseudoStateResolver pseudo_state_resolver;
@@ -215,12 +217,14 @@ PseudoElementType selector_get_pseudo_element(CssSelector* selector);
  * @param selector Selector to match
  * @param element Element to test
  * @param result Output: match result (optional)
+ * @param slot Originating element for a projected ::slotted match (optional)
  * @return true if selector matches element
  */
 bool selector_matcher_matches(SelectorMatcher* matcher,
                               CssSelector* selector,
                               DomElement* element,
-                              MatchResult* result);
+                              MatchResult* result,
+                              DomElement* slot = nullptr);
 
 /**
  * Check if a selector group matches an element (any selector in group)

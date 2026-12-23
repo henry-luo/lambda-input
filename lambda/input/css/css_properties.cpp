@@ -69,6 +69,9 @@ static CssPropertyCode mask_longhands[] = {
 static CssPropertyCode text_emphasis_longhands[] = {
     CSS_PROPERTY_TEXT_EMPHASIS_STYLE, CSS_PROPERTY_TEXT_EMPHASIS_COLOR
 };
+static CssPropertyCode flex_flow_longhands[] = {
+    CSS_PROPERTY_FLEX_DIRECTION, CSS_PROPERTY_FLEX_WRAP
+};
 static CssPropertyCode animation_longhands[] = {
     CSS_PROPERTY_ANIMATION_NAME, CSS_PROPERTY_ANIMATION_DURATION,
     CSS_PROPERTY_ANIMATION_TIMING_FUNCTION, CSS_PROPERTY_ANIMATION_DELAY,
@@ -301,7 +304,7 @@ static CssProperty property_definitions[] = {
     // Flexbox Properties
     {CSS_PROPERTY_FLEX_DIRECTION, "flex-direction", PROP_TYPE_KEYWORD, PROP_INHERIT_NO, "row", false, false, NULL, 0, validate_keyword, NULL},
     {CSS_PROPERTY_FLEX_WRAP, "flex-wrap", PROP_TYPE_KEYWORD, PROP_INHERIT_NO, "nowrap", false, false, NULL, 0, validate_keyword, NULL},
-    {CSS_PROPERTY_FLEX_FLOW, "flex-flow", PROP_TYPE_STRING, PROP_INHERIT_NO, "row nowrap", false, true, NULL, 0, validate_string, NULL},
+    {CSS_PROPERTY_FLEX_FLOW, "flex-flow", PROP_TYPE_STRING, PROP_INHERIT_NO, "row nowrap", false, true, flex_flow_longhands, 2, validate_string, NULL},
     {CSS_PROPERTY_JUSTIFY_CONTENT, "justify-content", PROP_TYPE_KEYWORD, PROP_INHERIT_NO, "flex-start", false, false, NULL, 0, validate_keyword, NULL},
     {CSS_PROPERTY_ALIGN_ITEMS, "align-items", PROP_TYPE_KEYWORD, PROP_INHERIT_NO, "stretch", false, false, NULL, 0, validate_keyword, NULL},
     {CSS_PROPERTY_ALIGN_CONTENT, "align-content", PROP_TYPE_KEYWORD, PROP_INHERIT_NO, "stretch", false, false, NULL, 0, validate_keyword, NULL},
@@ -2664,6 +2667,23 @@ static size_t css_space_list_count(const CssValue* value) {
         ? value->data.list.comma_separated ? 0 : (size_t)value->data.list.count : 1;
 }
 
+static bool css_flex_flow_components(const CssValue* value, const CssValue* members[2]) {
+    members[0] = members[1] = nullptr;
+    size_t count = css_space_list_count(value);
+    if (!count || count > 2) return false;
+    for (size_t i = 0; i < count; i++) {
+        const CssValue* item = css_space_list_item(value, i);
+        const CssEnumInfo* info = item && item->type == CSS_VALUE_TYPE_KEYWORD
+            ? css_enum_info(item->data.keyword) : nullptr;
+        if (!info || (info->group != CSS_VALUE_GROUP_FLEX_DIRECTION &&
+                      info->group != CSS_VALUE_GROUP_FLEX_WRAP)) return false;
+        size_t index = info->group == CSS_VALUE_GROUP_FLEX_WRAP;
+        if (members[index]) return false;
+        members[index] = item;
+    }
+    return true;
+}
+
 static bool css_flex_factor_valid(const CssValue* value) {
     return value && ((value->type == CSS_VALUE_TYPE_NUMBER && value->data.number.value >= 0.0) ||
         (value->type == CSS_VALUE_TYPE_FUNCTION && css_math_value_type(value) == CSS_MATH_NUMBER));
@@ -2715,6 +2735,22 @@ const CssValue* css_project_shorthand_longhand(Pool* pool, const CssValue* value
         if (!count || count > 2 || (longhand != CSS_PROPERTY_ROW_GAP && longhand != CSS_PROPERTY_COLUMN_GAP)) return nullptr;
         // a single gap value supplies both axes; two values keep row/column order.
         return css_space_list_item(value, longhand == CSS_PROPERTY_COLUMN_GAP && count == 2 ? 1 : 0);
+    }
+    if (shorthand == CSS_PROPERTY_FLEX_FLOW) {
+        if (longhand != CSS_PROPERTY_FLEX_DIRECTION && longhand != CSS_PROPERTY_FLEX_WRAP) return nullptr;
+        const CssValue* members[2];
+        if (!css_flex_flow_components(value, members)) return nullptr;
+        // an omitted component resets to its initial value in the same cascade position.
+        struct Defaults { CssValue members[2]; };
+        static const Defaults defaults = [] {
+            Defaults result = {};
+            for (CssValue& member : result.members) member.type = CSS_VALUE_TYPE_KEYWORD;
+            result.members[0].data.keyword = CSS_VALUE_ROW;
+            result.members[1].data.keyword = CSS_VALUE_NOWRAP;
+            return result;
+        }();
+        size_t index = longhand == CSS_PROPERTY_FLEX_WRAP;
+        return members[index] ? members[index] : &defaults.members[index];
     }
     if (shorthand != CSS_PROPERTY_FLEX) return value;
     const CssValue* members[3];
@@ -3638,12 +3674,19 @@ bool css_property_validate_value_mode(CssPropertyCode id,
         const CssValue* members[3];
         return css_value_contains_pending_substitution(value) || css_flex_components(value, members);
     }
-    if (id == CSS_PROPERTY_FLEX_DIRECTION) {
+    if (id == CSS_PROPERTY_FLEX_FLOW) {
+        const CssValue* members[2];
+        return css_value_is_global_keyword(value) || css_value_contains_pending_substitution(value) ||
+            css_flex_flow_components(value, members);
+    }
+    if (id == CSS_PROPERTY_FLEX_DIRECTION || id == CSS_PROPERTY_FLEX_WRAP) {
         if (css_value_contains_pending_substitution(value)) return true;
         if (value->type != CSS_VALUE_TYPE_KEYWORD) return false;
         const CssEnumInfo* info = css_enum_info(value->data.keyword);
+        CssEnumGroup group = id == CSS_PROPERTY_FLEX_DIRECTION
+            ? CSS_VALUE_GROUP_FLEX_DIRECTION : CSS_VALUE_GROUP_FLEX_WRAP;
         return info && (info->group == CSS_VALUE_GROUP_GLOBAL ||
-                        info->group == CSS_VALUE_GROUP_FLEX_DIRECTION);
+                        info->group == group);
     }
     if (id == CSS_PROPERTY_FLEX_BASIS) {
         return css_value_is_global_keyword(value) || css_value_contains_pending_substitution(value) ||
@@ -4851,6 +4894,7 @@ CssPropertyCode css_property_cascade_shorthand(CssPropertyCode property) {
         {CSS_PROPERTY_MARKER, marker_longhands, sizeof(marker_longhands) / sizeof(*marker_longhands)},
         {CSS_PROPERTY_CONTAINER, container_longhands, sizeof(container_longhands) / sizeof(*container_longhands)},
         {CSS_PROPERTY_FLEX, flex_longhands, sizeof(flex_longhands) / sizeof(*flex_longhands)},
+        {CSS_PROPERTY_FLEX_FLOW, flex_flow_longhands, sizeof(flex_flow_longhands) / sizeof(*flex_flow_longhands)},
         {CSS_PROPERTY_TEXT_EMPHASIS, text_emphasis_longhands, sizeof(text_emphasis_longhands) / sizeof(*text_emphasis_longhands)},
     };
     struct Index {

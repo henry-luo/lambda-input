@@ -695,7 +695,7 @@ static uint64_t style_recipe_hash(StyleEpochManager* manager,
         hash = style_hash_mix(hash, (uint64_t)entry->origin);
         hash = style_hash_mix(hash, entry->declaration_count);
         hash = style_hash_mix(hash, entry->scope.proximity);
-        hash = style_hash_mix(hash, entry->scope.shadow_host);
+        hash = style_hash_mix(hash, entry->scope.encapsulation_order);
     }
     return manager->force_hash_collision ? 0 : hash;
 }
@@ -712,7 +712,7 @@ static bool style_recipe_equal(StyleCanonicalEntry* canonical,
         StyleRecipeEntry* right = &builder->entries[i];
         if (left->rule != right->rule || left->origin != right->origin ||
             left->scope.proximity != right->scope.proximity ||
-            left->scope.shadow_host != right->scope.shadow_host ||
+            left->scope.encapsulation_order != right->scope.encapsulation_order ||
             left->declaration_count != right->declaration_count ||
             left->specificity.inline_style != right->specificity.inline_style ||
             left->specificity.ids != right->specificity.ids ||

@@ -105,6 +105,7 @@ typedef struct CssTransitionElemState {
     lam::OwnArr<CssTransitionTrack> tracks;
     int track_count;
     int track_capacity;
+    unsigned active_count;
     Pool* pool;
 } CssTransitionElemState;
 typedef struct CssWebAnimationState CssWebAnimationState;  // From radiant/view.hpp
@@ -1408,6 +1409,17 @@ struct DomElement : DomNode {
     void set_scroll_event_pending(bool value) { set_flag(ELMT_FLAG_SCROLL_EVENT_PENDING, value); }
     bool checked_dirty() const { return flag(ELMT_FLAG_CHECKED_DIRTY); }
     void set_checked_dirty(bool v) { set_flag(ELMT_FLAG_CHECKED_DIRTY, v); }
+    bool has_input_checkedness() const { return node_flags & DOM_NODE_FLAG_INPUT_CHECKED_SET; }
+    bool input_checkedness() {
+        return has_input_checkedness() ? (node_flags & DOM_NODE_FLAG_INPUT_CHECKED_VALUE) != 0
+                                      : has_attribute("checked");
+    }
+    void set_input_checkedness(bool checked) {
+        node_flags |= DOM_NODE_FLAG_INPUT_CHECKED_SET;
+        if (checked) node_flags |= DOM_NODE_FLAG_INPUT_CHECKED_VALUE;
+        else node_flags &= ~DOM_NODE_FLAG_INPUT_CHECKED_VALUE;
+    }
+    void clear_input_checkedness() { node_flags &= ~DOM_NODE_FLAG_INPUT_CHECKED_SET; }
     bool value_dirty() const { return flag(ELMT_FLAG_VALUE_DIRTY); }
     void set_value_dirty(bool v) { set_flag(ELMT_FLAG_VALUE_DIRTY, v); }
     bool option_dirty() const { return flag(ELMT_FLAG_OPTION_DIRTY); }
@@ -1823,6 +1835,8 @@ inline bool dom_option_is_selected(DomElement* option) {
     return option->has_attribute("selected");
 }
 
+bool dom_element_matches_checked(DomElement* element);
+
 // Return an option's text label with HTML ASCII whitespace collapsed and trimmed.
 void dom_option_text_normalized(DomElement* option, StrBuf* out);
 
@@ -2235,8 +2249,8 @@ DomElement* dom_parent_element(DomElement* element);
 
 inline bool dom_is_generated_pseudo_node(DomNode* node) {
     if (!node || !node->is_element()) return false;
-    DomElement* element = node->as_element();
-    return element->tag_name() && element->tag_name()[0] == ':' && element->tag_name()[1] == ':';
+    const char* tag = node->as_element()->tag_name();
+    return tag && tag[0] == ':' && tag[1] == ':';
 }
 
 #endif // DOM_ELEMENT_H

@@ -205,6 +205,7 @@ typedef struct Html5Parser {
 
     // Flags
     bool scripting_enabled;
+    bool decode_json_ld;       // convert data blocks into structured HTML input values
     bool frameset_ok;
     bool foster_parenting;
     bool ignore_next_lf;

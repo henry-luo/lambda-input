@@ -140,11 +140,30 @@ static bool is_processed(NetworkResource* res) {
     return processed;
 }
 
+static void deliver_additional_stylesheets(NetworkResource* res, DomDocument* doc, bool loaded) {
+    const NetworkResourceProcessor* processor = network_resource_processor_get();
+    if (!doc || !processor || !processor->deliver_stylesheet) return;
+    for (CssResourceConsumer* consumer = res->additional_stylesheets; consumer; consumer = consumer->next) {
+        if (consumer->delivered) continue;
+        consumer->delivered = true;
+        DomNode* node = dom_node_ref_validate(doc, consumer->owner);
+        DomElement* owner = node ? node->as_element() : nullptr;
+        if (!owner) continue;
+        dom_node_retain_live(owner);
+        processor->deliver_stylesheet(res, doc, owner, loaded);
+        dom_node_release_live(owner);
+    }
+}
+
 static void process_ready_resource_on_main(NetworkResourceManager* mgr, NetworkResource* res) {
-    if (!mgr || !res || is_processed(res)) return;
+    if (!mgr || !res) return;
     if (res->state != STATE_COMPLETED && res->state != STATE_CACHED) return;
 
     DomDocument* doc = mgr->document;
+    if (is_processed(res)) {
+        deliver_additional_stylesheets(res, doc, !res->optional_failure);
+        return;
+    }
     log_debug("network: main-thread processing resource: %s", res->url);
 
     if (res->on_complete) {
@@ -185,6 +204,7 @@ static void process_ready_resource_on_main(NetworkResourceManager* mgr, NetworkR
         }
     }
 
+    deliver_additional_stylesheets(res, doc, true);
     mark_processed(res);
     count_completed_if_needed(mgr, res);
 }
@@ -215,8 +235,12 @@ static void set_resource_document_referrer(NetworkResourceManager* mgr,
 }
 
 static void process_failed_resource_on_main(NetworkResourceManager* mgr, NetworkResource* res) {
-    if (!mgr || !res || is_processed(res)) return;
+    if (!mgr || !res) return;
     if (res->state != STATE_FAILED) return;
+    if (is_processed(res)) {
+        deliver_additional_stylesheets(res, mgr->document, false);
+        return;
+    }
 
     log_debug("network: main-thread handling failed resource: %s", res->url);
 
@@ -227,6 +251,7 @@ static void process_failed_resource_on_main(NetworkResourceManager* mgr, Network
     if (mgr->document && processor && processor->handle_failure) {
         processor->handle_failure(res, mgr->document);
     }
+    deliver_additional_stylesheets(res, mgr->document, false);
 
     if (resource_failure_is_optional(res)) {
         pthread_mutex_lock(&mgr->mutex);
@@ -518,6 +543,31 @@ NetworkResource* resource_manager_find(NetworkResourceManager* mgr, const char* 
     return resource;
 }
 
+static bool same_stylesheet_owner(const DomNodeRef& left, const DomNodeRef& right) {
+    return left.address == right.address && left.lifetime_stamp == right.lifetime_stamp;
+}
+
+static void add_stylesheet_consumer_locked(NetworkResourceManager* mgr,
+        NetworkResource* resource, DomElement* owner) {
+    DomNodeRef reference = dom_node_ref(owner);
+    if (resource->type == RESOURCE_CSS && same_stylesheet_owner(reference, resource->owner_node)) return;
+    auto** tail = &resource->additional_stylesheets;
+    while (*tail) {
+        if (same_stylesheet_owner(reference, (*tail)->owner)) return;
+        tail = &(*tail)->next;
+    }
+    auto* delivery = (CssResourceConsumer*)mem_calloc(1, sizeof(CssResourceConsumer), MEM_CAT_NETWORK);
+    if (!delivery) return;
+    delivery->owner = reference;
+    *tail = delivery;
+
+    // The URL owns the transfer, while each link receives its own sheet and event.
+    if (resource->state == STATE_COMPLETED || resource->state == STATE_CACHED)
+        queue_ready_resource_locked(mgr, resource);
+    else if (resource->state == STATE_FAILED)
+        queue_failed_resource_locked(mgr, resource);
+}
+
 NetworkResource* resource_manager_load(NetworkResourceManager* mgr,
                                       const char* url,
                                       ResourceType type,
@@ -554,6 +604,7 @@ NetworkResource* resource_manager_load(NetworkResourceManager* mgr,
                     queue_failed_resource_locked(mgr, res);
             }
         }
+        if (type == RESOURCE_CSS && owner) add_stylesheet_consumer_locked(mgr, res, owner);
 
         // if already completed or cached, return immediately
         if (res->state == STATE_COMPLETED || res->state == STATE_CACHED) {

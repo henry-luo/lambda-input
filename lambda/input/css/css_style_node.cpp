@@ -71,7 +71,7 @@ static bool css_rollback_allows_candidate(const CssDeclaration* rollback,
         return css_revert_can_use_origin(rollback, candidate);
     }
     if (candidate->origin != rollback->origin ||
-        candidate->scope.shadow_host != rollback->scope.shadow_host) return true;
+        candidate->scope.encapsulation_order != rollback->scope.encapsulation_order) return true;
     // Inline declarations form their own unlayered cascade position.
     if (rollback->specificity.inline_style) {
         return !candidate->specificity.inline_style;
@@ -651,8 +651,8 @@ int css_declaration_cascade_compare(const CssDeclaration* a, const CssDeclaratio
 
     bool important = a->important || a->specificity.important;
     // Outer normal rules and inner important rules win before layer or specificity.
-    if (a->scope.shadow_host != b->scope.shadow_host)
-        return a->scope.shadow_host == important ? 1 : -1;
+    if (a->scope.encapsulation_order != b->scope.encapsulation_order)
+        return (a->scope.encapsulation_order > b->scope.encapsulation_order) == important ? 1 : -1;
 
     if (a->specificity.inline_style != b->specificity.inline_style) {
         return a->specificity.inline_style ? 1 : -1;
@@ -1064,16 +1064,24 @@ static CssDeclaration* style_tree_cache_node_winner(StyleTree* tree, StyleNode* 
 // this static index avoids a registry-sized AVL scan when preparing a tree.
 struct StyleDeclarationPresence {
     static constexpr size_t words = CSS_DECLARATION_PRESENCE_WORDS;
-    uint64_t members[CSS_PROPERTY_COUNT][words] = {};
+    static_assert(words <= 64, "property presence words must fit the update mask");
+    struct Source {
+        uint64_t members[words];
+        uint64_t changed_words;
+        void add(size_t property) {
+            size_t word = property / 64;
+            members[word] |= UINT64_C(1) << (property % 64);
+            changed_words |= UINT64_C(1) << word;
+        }
+    } sources[CSS_PROPERTY_COUNT] = {};
+
     StyleDeclarationPresence() {
         for (int property = 1; property < CSS_PROPERTY_COUNT; property++) {
-            uint64_t bit = UINT64_C(1) << (property % 64);
-            size_t word = (size_t)property / 64 % words;
-            members[property][word] |= bit;
+            sources[property].add(property);
             CssPropertyCode shorthand = css_property_cascade_shorthand((CssPropertyCode)property);
-            if (shorthand > 0 && shorthand < CSS_PROPERTY_COUNT) members[shorthand][word] |= bit;
+            if (shorthand > 0 && shorthand < CSS_PROPERTY_COUNT) sources[shorthand].add(property);
+            sources[CSS_PROPERTY_ALL].add(property);
         }
-        for (size_t word = 0; word < words; word++) members[CSS_PROPERTY_ALL][word] = UINT64_MAX;
     }
 };
 
@@ -1086,8 +1094,12 @@ static bool style_tree_prepare_declaration_node(StyleNode* node, void* context) 
     }
     node->has_cached_winner = false;
     if (node->property_code > 0 && node->property_code < CSS_PROPERTY_COUNT) {
-        for (size_t word = 0; word < StyleDeclarationPresence::words; word++)
-            tree->declaration_presence[word] |= index.members[node->property_code][word];
+        const auto& source = index.sources[node->property_code];
+        // ordinary longhands contribute only one word even with an exact index.
+        for (uint64_t words = source.changed_words; words; words &= words - 1) {
+            size_t word = __builtin_ctzll(words);
+            tree->declaration_presence[word] |= source.members[word];
+        }
     }
     // canonical readers share an immutable epoch; fill every winner before publication.
     if (tree->canonical_owner) style_tree_cache_node_winner(tree, node);
@@ -1140,8 +1152,7 @@ static CssDeclaration* style_tree_lookup_declaration(StyleTree* tree,
         return style_tree_lookup_declaration_uncached(tree, property, authored);
     style_tree_init_declaration_cache(tree);
     uint64_t bit = UINT64_C(1) << ((size_t)property % 64);
-    // fold into two words so fewer unrelated declarations trigger absent-property AVL probes.
-    if (!(tree->declaration_presence[(size_t)property / 64 % CSS_DECLARATION_PRESENCE_WORDS] & bit)) return NULL;
+    if (!(tree->declaration_presence[(size_t)property / 64] & bit)) return NULL;
     AvlNode* entry = avl_tree_search(tree->tree, property);
     StyleNode* node = entry ? (StyleNode*)entry->declaration : NULL;
     if (node && node->has_cached_winner) return node->cached_winner;

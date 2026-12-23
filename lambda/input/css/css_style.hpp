@@ -1300,7 +1300,7 @@ typedef void (*CssDeclarationPayloadReleaseFn)(void* owner);
 
 typedef struct CssCascadeScope {
     uint32_t proximity; // zero is unscoped; scoped values store ancestor hops plus one
-    bool shadow_host;   // declaration comes from the element's own shadow tree
+    uint32_t encapsulation_order; // own tree, then assigned slot chain, then hosted tree
 } CssCascadeScope;
 
 // CSS Declaration with metadata
@@ -1579,6 +1579,9 @@ typedef struct CssStylesheet {
     bool uses_nesting;           // Whether the stylesheet uses CSS nesting
     bool uses_custom_properties; // Whether the stylesheet uses custom properties
 } CssStylesheet;
+
+// detached link nodes retain their decoded sheets without applying the rules.
+bool css_stylesheet_has_connected_owner(const CssStylesheet* stylesheet);
 
 // ============================================================================
 // CSS Property System Functions

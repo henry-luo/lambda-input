@@ -68,6 +68,11 @@ void free_network_resource(NetworkResource* res) {
     mem_free(res->referrer_url);
     mem_free(res->local_path);
     mem_free(res->error_message);
+    while (res->additional_stylesheets) {
+        CssResourceConsumer* next = res->additional_stylesheets->next;
+        mem_free(res->additional_stylesheets);
+        res->additional_stylesheets = next;
+    }
     mem_free(res);
 }
 

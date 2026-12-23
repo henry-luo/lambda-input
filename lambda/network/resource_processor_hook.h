@@ -16,6 +16,7 @@ typedef struct NetworkResourceProcessor {
     void (*handle_failure)(NetworkResource*, DomDocument*);
     void (*release_image)(NetworkResource*);
     void (*request_layout_update)(NetworkResourceManager*, bool needs_reflow, bool needs_repaint);
+    void (*deliver_stylesheet)(NetworkResource*, DomDocument*, DomElement*, bool loaded);
 } NetworkResourceProcessor;
 
 void network_resource_processor_register(const NetworkResourceProcessor* processor);

@@ -48,6 +48,12 @@ typedef enum {
     STATE_CACHED        // Served from cache
 } ResourceState;
 
+typedef struct CssResourceConsumer {
+    DomNodeRef owner;
+    struct CssResourceConsumer* next;
+    bool delivered;
+} CssResourceConsumer;
+
 // Network resource structure
 typedef struct NetworkResource {
     char* url;                      // Absolute URL
@@ -59,6 +65,7 @@ typedef struct NetworkResource {
     
     // Dependency tracking
     DomNodeRef owner_node;           // weak identity of the requesting element
+    CssResourceConsumer* additional_stylesheets; // separate link owners for the same bytes
     void* dependents;               // ArrayList of dependent resources
     
     // Timing & error info
