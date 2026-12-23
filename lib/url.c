@@ -16,6 +16,34 @@
 #include "str.h"
 #include "hex.h"
 
+UrlDiagnostic url_diagnostic(const char* url) {
+    UrlDiagnostic display = {0};
+    if (!url) return display;
+    size_t length = strlen(url);
+    str_trim(&url, &length);
+    size_t label_length = strcspn(url, "?#");
+    const char* end = url + (label_length < length ? label_length : length);
+    const char* scheme = strstr(url, "://");
+    const char* authority = url_has_authority_prefix(url) ? url + 2
+        : scheme && scheme + 3 <= end ? scheme + 3 : NULL;
+    const char* text = url;
+    size_t used = 0;
+    if (authority) {
+        const char* authority_end = memchr(authority, '/', (size_t)(end - authority));
+        if (!authority_end) authority_end = end;
+        for (const char* cursor = authority; cursor < authority_end; cursor++) {
+            if (*cursor == '@') text = cursor + 1;
+        }
+        if (text != url) {
+            used = (size_t)(authority - url);
+            if (used >= sizeof(display.text)) return display;
+            memcpy(display.text, url, used);
+        }
+    }
+    str_copy(display.text + used, sizeof(display.text) - used, text, (size_t)(end - text));
+    return display;
+}
+
 // String allocation helper
 String* url_create_string(const char* value) {
     if (!value) return NULL;

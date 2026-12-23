@@ -389,6 +389,8 @@ typedef struct Type {
     // LIT_TYPE_MAP, …) share the map/element tag but are plain `Type`s, so
     // reaching for a TypeMap field on them would read past their end.
     uint8_t is_nominal:1;
+    // type() retains a structural shape for reflection, with kind equality.
+    uint8_t is_kind_reflection:1;
 } Type;
 
 // Immutable proof attached to a homogeneous array carrier. It records the

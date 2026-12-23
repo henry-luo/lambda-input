@@ -22,7 +22,6 @@
 #include "lib/log.h"
 #include "lib/memtrack.h"
 #include "lib/url.h"
-#include "lib/rdb.h"
 #include "lib/hashmap_helpers.h"
 #include "lib/file.h"
 #include "lib/path_str.h"
@@ -223,12 +222,10 @@ Target* item_to_target(uint64_t item, Url* cwd) {
             mem_free(target);
             return NULL;
         }
-        // RDB9: a URL may carry credentials (database URIs do); never log them
 #if !defined(LAMBDA_NO_RESOURCE_CACHE) && !defined(LAMBDA_IME_RESOURCE_IO)
-        char redacted[1024];
         if (log_debug_enabled(log_default_category)) {
-            rdb_redact_uri(url_str, redacted, sizeof(redacted));
-            log_debug("item_to_target: parsing URL '%s'", redacted);
+            // diagnostics share the same credential handling as the HTTP provider.
+            log_debug("item_to_target: parsing URL '%s'", url_diagnostic(url_str).text);
         }
 #endif
 

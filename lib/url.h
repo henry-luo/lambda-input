@@ -158,6 +158,13 @@ char* url_join_path_segments(char** segments, int segment_count);
 
 // Utility functions for relative URL resolution
 bool url_is_absolute_url(const char* input);
+
+typedef struct UrlDiagnostic {
+    char text[512];
+} UrlDiagnostic;
+
+// A bounded display label. User info, query and fragment never enter diagnostics.
+UrlDiagnostic url_diagnostic(const char* url);
 bool url_starts_with_scheme(const char* input);
 bool url_has_authority_prefix(const char* input);
 char* url_extract_path_from_authority_relative(const char* input);

@@ -2754,8 +2754,7 @@ static Input* input_from_local_path(const char* pathname, Url* abs_url,
 Input* input_from_url_with_options_deferred(String* url, String* type, String* flavor, Url* cwd,
         const InputParseOptions* options, const char** deferred_tex_type) {
     if (deferred_tex_type) *deferred_tex_type = nullptr;
-    log_debug("input_from_url: ENTRY url='%s', type='%s'", url ? url->chars : "null", type ? type->chars : "null");
-    log_debug("input_data at: %s, type: %s, cwd: %p", url ? url->chars : "null", type ? type->chars : "null", cwd);
+    if (!url) return nullptr;
 
     Url* abs_url;
     if (cwd) {
@@ -2849,7 +2848,7 @@ Input* input_from_url_with_options_deferred(String* url, String* type, String* f
         return input;
     }
     else {
-        log_debug("Unsupported URL scheme for: %s\n", url ? url->chars : "null");
+        log_debug("input_from_url: unsupported URL scheme %d", abs_url->scheme);
         url_destroy(abs_url);
         return NULL;
     }
@@ -2911,9 +2910,8 @@ static Input* input_from_target_impl(Target* target, String* type,
     // For URL targets, use the existing URL-based dispatch
     if (target->type == TARGET_TYPE_URL && target->url) {
         Url* url = target->url;
-        char redacted_href[1024];
-        rdb_redact_uri(url->href ? url->href->chars : "null", redacted_href, sizeof(redacted_href));
-        log_debug("input_from_target: URL target, href=%s", redacted_href);
+        log_debug("input_from_target: URL target, href=%s",
+            url_diagnostic(url->href ? url->href->chars : nullptr).text);
 
         // Handle different URL schemes
         if (target->scheme == TARGET_SCHEME_FILE) {

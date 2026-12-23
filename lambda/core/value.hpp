@@ -33,6 +33,7 @@ enum TypeKind {
     TYPE_KIND_GRAMMAR,
     TYPE_KIND_GRAMMAR_RULE,
     TYPE_KIND_BINARY_SCHEMA,
+    TYPE_KIND_CONTAINER_PATTERN,
 };
 
 // Name - a qualified name with optional namespace

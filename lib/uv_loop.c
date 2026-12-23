@@ -205,6 +205,10 @@ int lambda_uv_instance_run(LambdaUvLoop* instance, uv_run_mode mode) {
     return result;
 }
 
+bool lambda_uv_instance_is_running(const LambdaUvLoop* instance) {
+    return instance && instance->run_depth != 0;
+}
+
 void lambda_uv_instance_stop(LambdaUvLoop* instance) {
     if (instance && instance->loop) uv_stop(instance->loop);
 }

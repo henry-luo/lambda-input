@@ -27,6 +27,7 @@
 #include "lib/str.h"
 #include "lib/string.h"
 #include "lib/mime-detect.h"
+#include "lib/url.h"
 
 // Structure to hold response data
 typedef struct {
@@ -258,8 +259,6 @@ static char* download_http_content_impl(const char* url, size_t* content_size,
         return NULL;
     }
     CURLcode res;
-    char transport_error[CURL_ERROR_SIZE] = {};
-    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, transport_error);
 
     // Configure curl options
     curl_easy_setopt(curl, CURLOPT_URL, url);
@@ -297,39 +296,41 @@ static char* download_http_content_impl(const char* url, size_t* content_size,
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
 
     // Perform the request
-    log_debug("HTTP: Downloading %s\n", url);
+    UrlDiagnostic diagnostic = url_diagnostic(url);
+    log_debug("HTTP: Downloading %s\n", diagnostic.text);
     res = curl_easy_perform(curl);
 
     if (res != CURLE_OK) {
         // Provide specific error messages for common failure modes
-        const char* detail = transport_error[0] ? transport_error : curl_easy_strerror(res);
+        // The detailed transport buffer may echo request or redirect data.
+        const char* detail = curl_easy_strerror(res);
         switch (res) {
             case CURLE_SSL_CONNECT_ERROR:
                 // a peer closing the handshake is not evidence of an invalid certificate.
-                log_error("HTTP: TLS handshake failed for %s: %s", url, detail);
+                log_error("HTTP: TLS handshake failed for %s: %s", diagnostic.text, detail);
                 break;
             case CURLE_SSL_CERTPROBLEM:
             case CURLE_SSL_CIPHER:
             case CURLE_PEER_FAILED_VERIFICATION:
             case CURLE_SSL_PINNEDPUBKEYNOTMATCH:
-                log_error("HTTP: SSL/TLS certificate error for %s: %s", url, detail);
+                log_error("HTTP: SSL/TLS certificate error for %s: %s", diagnostic.text, detail);
                 break;
             case CURLE_TOO_MANY_REDIRECTS:
                 log_error("HTTP: Redirect loop detected for %s (max %ld redirects exceeded)",
-                          url, config ? config->max_redirects : default_http_config.max_redirects);
+                          diagnostic.text, config ? config->max_redirects : default_http_config.max_redirects);
                 break;
             case CURLE_OPERATION_TIMEDOUT:
                 log_error("HTTP: Request timed out for %s (limit %lds)",
-                          url, config ? config->timeout_seconds : default_http_config.timeout_seconds);
+                          diagnostic.text, config ? config->timeout_seconds : default_http_config.timeout_seconds);
                 break;
             case CURLE_COULDNT_RESOLVE_HOST:
-                log_error("HTTP: Could not resolve host for %s", url);
+                log_error("HTTP: Could not resolve host for %s", diagnostic.text);
                 break;
             case CURLE_COULDNT_CONNECT:
-                log_error("HTTP: Connection refused for %s", url);
+                log_error("HTTP: Connection refused for %s", diagnostic.text);
                 break;
             default:
-                log_error("HTTP: Download failed for %s: %s", url, curl_easy_strerror(res));
+                log_error("HTTP: Download failed for %s: %s", diagnostic.text, detail);
                 break;
         }
         if (response.cookie_jar && !cookie_jar_flush(response.cookie_jar)) {
@@ -348,7 +349,7 @@ static char* download_http_content_impl(const char* url, size_t* content_size,
     if (status) *status = response_code;
 
     if (response_code >= 400) {
-        log_error("HTTP: Server returned error %ld for %s", response_code, url);
+        log_error("HTTP: Server returned error %ld for %s", response_code, diagnostic.text);
     }
     // completed error documents retain their origin body; resources still reject HTTP errors.
     if (response_code >= 400 && (policy == HTTP_REQUIRE_SUCCESS || response_code >= 600)) {
@@ -363,7 +364,7 @@ static char* download_http_content_impl(const char* url, size_t* content_size,
     }
 
     log_debug("HTTP: Successfully downloaded %zu bytes from %s (HTTP %ld)\n",
-              response.body.length, url, response_code);
+              response.body.length, diagnostic.text, response_code);
 
     // Capture effective URL after redirects (may differ from original url)
     if (effective_url) {
@@ -371,7 +372,7 @@ static char* download_http_content_impl(const char* url, size_t* content_size,
         curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &eff_url);
         if (eff_url && strcmp(eff_url, url) != 0) {
             *effective_url = mem_strdup(eff_url, MEM_CAT_TEMP);
-            log_debug("HTTP: Effective URL after redirect: %s", *effective_url);
+            log_debug("HTTP: Effective URL after redirect: %s", url_diagnostic(eff_url).text);
         } else {
             *effective_url = NULL;
         }
@@ -417,7 +418,7 @@ static char* download_http_content_with_enhanced_cache(const char* url,
     EnhancedFileCache* cache = enhanced_cache_create(
         cache_dir, HTTP_CACHE_MAX_SIZE, HTTP_CACHE_MAX_ENTRIES);
     if (!cache) {
-        log_debug("HTTP: enhanced cache unavailable for %s", url);
+        log_debug("HTTP: enhanced cache unavailable for %s", url_diagnostic(url).text);
         return require_cache_path ? NULL : download_http_content_impl(
             url, content_size, NULL, NULL, NULL, max_bytes, content_type);
     }
@@ -435,7 +436,7 @@ static char* download_http_content_with_enhanced_cache(const char* url,
             content = NULL;
         }
         if (content) {
-            log_debug("HTTP: native cache hit for %s (%zu bytes)", url, cached_size);
+            log_debug("HTTP: native cache hit for %s (%zu bytes)", url_diagnostic(url).text, cached_size);
             if (content_size) *content_size = cached_size;
             if (content_type) *content_type = cached_type;
             enhanced_cache_destroy(cache);
@@ -457,7 +458,7 @@ static char* download_http_content_with_enhanced_cache(const char* url,
         headers.content_type = downloaded_type ? downloaded_type : "";
         cache_path = enhanced_cache_store(cache, url, content, downloaded_size, &headers);
         if (cache_path) {
-            log_debug("HTTP: stored native cache entry for %s", url);
+        log_debug("HTTP: stored native cache entry for %s", url_diagnostic(url).text);
         } else if (require_cache_path) {
             // Callers such as the package installer require a durable path.
             mem_free(content);
@@ -805,7 +806,8 @@ FetchResponse* http_fetch2(const char* url, const FetchConfig* config, FetchFail
     }
 
     // Perform the request
-    log_debug("HTTP: Fetching %s\n", url);
+    UrlDiagnostic diagnostic = url_diagnostic(url);
+    log_debug("HTTP: Fetching %s\n", diagnostic.text);
     res = curl_easy_perform(curl);
     if (header_context.cookie_jar && !cookie_jar_flush(header_context.cookie_jar)) {
         log_error("HTTP: failed to persist Fetch/XHR response cookies");
@@ -850,13 +852,13 @@ FetchResponse* http_fetch2(const char* url, const FetchConfig* config, FetchFail
     curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &eff_url);
     if (eff_url && strcmp(eff_url, url) != 0) {
         response->effective_url = mem_strdup(eff_url, MEM_CAT_TEMP);
-        log_debug("HTTP: Effective URL after redirect: %s", response->effective_url);
+        log_debug("HTTP: Effective URL after redirect: %s", url_diagnostic(eff_url).text);
     } else {
         response->effective_url = NULL;
     }
 
     log_debug("HTTP: Successfully fetched %zu bytes from %s (HTTP %ld)\n",
-           response->size, url, response->status_code);
+           response->size, diagnostic.text, response->status_code);
 
     // Cleanup
     curl_easy_cleanup(curl);

@@ -544,6 +544,16 @@ TEST_F(UrlExtraTest, ExtremelyLongUrls) {
     }
 }
 
+TEST_F(UrlExtraTest, DiagnosticDropsUserInfoQueryAndFragment) {
+    UrlDiagnostic diagnostic = url_diagnostic("https://user:secret@example.test:8443/doc?opaque=credential#private");
+    EXPECT_STREQ(diagnostic.text, "https://example.test:8443/doc");
+    diagnostic = url_diagnostic("https://[::1]/reports/user@team?arbitrary=value");
+    EXPECT_STREQ(diagnostic.text, "https://[::1]/reports/user@team");
+    diagnostic = url_diagnostic("  //user:secret@example.test/doc?opaque=credential");
+    EXPECT_STREQ(diagnostic.text, "//example.test/doc");
+    EXPECT_STREQ(url_diagnostic(nullptr).text, "");
+}
+
 // ── url_from_local_path / url_to_local_path round-trip ──
 TEST_F(UrlExtraTest, FromLocalPathPosix) {
     char* u = url_from_local_path("/Users/henry/file.html");

@@ -1465,11 +1465,14 @@ static inline const char* type_contract_display_name(const Type* type) {
 // carrier, not as a value representation. A shaped field with one of those
 // contracts must retain its boxed Item; dispatching it through the `type`
 // pointer lane corrupts unions such as string | error.
-static inline Type* type_field_unwrap_simple_decl(Type* type) {
+static inline Type* type_field_unwrap_simple_decl(Type* type, bool equality = false) {
     while (type && type->type_id == LMD_TYPE_TYPE &&
             !type_is_global_meta_type(type) && type->kind == TYPE_KIND_SIMPLE) {
         Type* inner = ((TypeType*)type)->type;
         if (!inner) break;
+        if (equality && type->is_kind_reflection) {
+            return inner->type_id == LMD_TYPE_ELEMENT ? &TYPE_ELMT : &TYPE_MAP;
+        }
         type = inner;
     }
     return type;

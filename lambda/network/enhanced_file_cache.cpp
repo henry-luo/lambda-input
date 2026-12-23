@@ -10,6 +10,7 @@
 #include "lib/mem.h"
 #include "lib/hex.h"
 #include "lib/digest.h"
+#include "lib/url.h"
 #include <string.h>
 #include <errno.h>
 
@@ -121,7 +122,7 @@ static void cache_entry_evict(const char* url, void* value, size_t bytes, void* 
     (void)bytes;
     CacheMetadata* meta = (CacheMetadata*)value;
     if (!meta) return;
-    log_debug("cache: removing entry: %s", url);
+    log_debug("cache: removing entry: %s", url_diagnostic(url).text);
     EnhancedFileCache* cache = (EnhancedFileCache*)udata;
     if ((!cache || cache->remove_files_on_evict) && meta->cache_path) {
         file_delete(meta->cache_path);
@@ -213,7 +214,7 @@ static CacheMetadata* enhanced_cache_restore_persisted_entry_locked(
         return NULL;
     }
 
-    log_debug("cache: restored persisted entry for %s", url);
+    log_debug("cache: restored persisted entry for %s", url_diagnostic(url).text);
     return meta;
 }
 
@@ -317,8 +318,8 @@ char* enhanced_cache_lookup(EnhancedFileCache* cache, const char* url) {
         cache->miss_count++;
     }
     pthread_rwlock_unlock(&cache->rwlock);
-    if (result) log_debug("cache: hit for %s -> %s", url, result);
-    else log_debug("cache: miss for %s", url);
+    if (result) log_debug("cache: hit for %s -> %s", url_diagnostic(url).text, result);
+    else log_debug("cache: miss for %s", url_diagnostic(url).text);
     return result;
 }
 
@@ -377,7 +378,7 @@ static char* enhanced_cache_store_impl(EnhancedFileCache* cache, const char* url
             pthread_rwlock_unlock(&cache->rwlock);
             return NULL;
         }
-        log_debug("cache: updated %s (%zu bytes) -> %s", url, size, path);
+        log_debug("cache: updated %s (%zu bytes) -> %s", url_diagnostic(url).text, size, path);
     } else {
         char* metadata_path = mem_strdup(path, MEM_CAT_NETWORK);
         meta = cache_metadata_create(metadata_path, size, headers);
@@ -392,7 +393,7 @@ static char* enhanced_cache_store_impl(EnhancedFileCache* cache, const char* url
             pthread_rwlock_unlock(&cache->rwlock);
             return NULL;
         }
-        log_debug("cache: stored %s (%zu bytes) -> %s", url, size, path);
+        log_debug("cache: stored %s (%zu bytes) -> %s", url_diagnostic(url).text, size, path);
     }
 
     pthread_rwlock_unlock(&cache->rwlock);
@@ -413,7 +414,7 @@ char* enhanced_cache_try_store(EnhancedFileCache* cache, const char* url,
                                const char* content, size_t size,
                                const HttpCacheHeaders* headers) {
     if (!cache_acquire_write_slot(cache, false)) {
-        log_debug("cache: skipped bounded cache write for %s", url ? url : "(null)");
+        log_debug("cache: skipped bounded cache write for %s", url_diagnostic(url).text);
         return NULL;
     }
     char* path = enhanced_cache_store_impl(cache, url, content, size, headers);

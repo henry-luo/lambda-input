@@ -31,6 +31,7 @@ void lambda_uv_instance_set_drains(LambdaUvLoop* instance,
     LambdaUvDrain microtask, LambdaUvDrain task, void* context);
 void lambda_uv_instance_checkpoint(LambdaUvLoop* instance);
 int lambda_uv_instance_run(LambdaUvLoop* instance, uv_run_mode mode);
+bool lambda_uv_instance_is_running(const LambdaUvLoop* instance);
 void lambda_uv_instance_stop(LambdaUvLoop* instance);
 int lambda_uv_instance_destroy(LambdaUvLoop* instance);
 
