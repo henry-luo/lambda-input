@@ -157,3 +157,32 @@ TEST(UvLoopInstanceTest, LegacyCheckpointAndLoopStillWork) {
     lambda_uv_cleanup();
     EXPECT_EQ(lambda_uv_loop(), nullptr);
 }
+
+TEST(UvLoopInstanceTest, WorkerWakeCannotReachAReplacementSharedLoop) {
+    ASSERT_EQ(lambda_uv_init(), 0);
+    struct WakeProbe {
+        uv_async_t handle;
+        uint64_t generation;
+        bool sent;
+        int calls;
+    } probe = {};
+    probe.generation = lambda_uv_generation();
+    ASSERT_EQ(uv_async_init(lambda_uv_loop(), &probe.handle, [](uv_async_t* handle) {
+        static_cast<WakeProbe*>(handle->data)->calls++;
+        uv_close(reinterpret_cast<uv_handle_t*>(handle), nullptr);
+    }), 0);
+    probe.handle.data = &probe;
+    uv_thread_t worker;
+    ASSERT_EQ(uv_thread_create(&worker, [](void* data) {
+        auto* wake = static_cast<WakeProbe*>(data);
+        wake->sent = lambda_uv_async_send(&wake->handle, wake->generation);
+    }, &probe), 0);
+    ASSERT_EQ(uv_thread_join(&worker), 0);
+    EXPECT_TRUE(probe.sent);
+    EXPECT_EQ(lambda_uv_run(), 0);
+    EXPECT_EQ(probe.calls, 1);
+    lambda_uv_cleanup();
+    ASSERT_EQ(lambda_uv_init(), 0);
+    EXPECT_FALSE(lambda_uv_async_send(&probe.handle, probe.generation));
+    lambda_uv_cleanup();
+}

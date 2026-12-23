@@ -27,6 +27,8 @@
 typedef struct CurlMultiRequest {
     struct NetworkResource* resource;
     void* request_data;
+    CURL* easy;
+    CurlMultiEasyCompletion complete_easy;
 } CurlMultiRequest;
 
 typedef struct HeaderCallbackCtx {
@@ -39,6 +41,7 @@ typedef struct CurlMultiTransfer {
     struct NetworkResource* resource;
     void* request_data;
     CURL* easy;
+    CurlMultiEasyCompletion complete_easy;
     HeaderCallbackCtx* header_ctx;
     struct curl_slist* request_headers;
     ByteBuilder body;
@@ -237,7 +240,7 @@ static bool finish_transfer(CurlMultiTransfer* transfer, CURLcode result) {
 static void transfer_free(CurlMultiTransfer* transfer) {
     if (!transfer) return;
     if (transfer->header_ctx) mem_free(transfer->header_ctx);
-    if (transfer->easy) curl_easy_cleanup(transfer->easy);
+    if (transfer->easy && !transfer->complete_easy) curl_easy_cleanup(transfer->easy);
     curl_slist_free_all(transfer->request_headers);
     byte_builder_destroy(&transfer->body);
     mem_free(transfer);
@@ -290,7 +293,6 @@ static bool configure_transfer(CurlMultiTransfer* transfer) {
     curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, RADIANT_HTTP_ACCEPT_ENCODING);
     curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
     curl_easy_setopt(easy, CURLOPT_MAXCONNECTS, 6L);
-    curl_easy_setopt(easy, CURLOPT_PRIVATE, transfer);
 
     CookieJar* jar = (res->manager) ? res->manager->cookie_jar : NULL;
     cookie_jar_import_curl(jar, easy);
@@ -304,7 +306,6 @@ static bool configure_transfer(CurlMultiTransfer* transfer) {
             transfer->header_ctx->request_url = res->url;
             curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, header_callback);
             curl_easy_setopt(easy, CURLOPT_HEADERDATA, transfer->header_ctx);
-            curl_easy_setopt(easy, CURLOPT_PRIVATE, transfer);
         }
     }
 
@@ -317,46 +318,58 @@ static void request_free(CurlMultiRequest* request) {
 }
 
 static void complete_request(CurlMultiBackend* backend,
-                             CurlMultiTransfer* transfer,
-                             bool success) {
-    void* request_data = transfer->request_data;
-
+                             CurlMultiTransfer* transfer, CURLcode result) {
+    bool success = !transfer->complete_easy && finish_transfer(transfer, result);
     pthread_mutex_lock(&backend->mutex);
     if (backend->active_count > 0) backend->active_count--;
     pthread_cond_broadcast(&backend->cond);
     pthread_mutex_unlock(&backend->mutex);
 
-    if (backend->callback) {
-        backend->callback(request_data, success, backend->callback_data);
+    if (transfer->complete_easy) {
+        transfer->complete_easy(transfer->request_data, result);
+    } else if (backend->callback) {
+        backend->callback(transfer->request_data, success, backend->callback_data);
     }
 }
 
-static bool add_pending_transfer(CurlMultiBackend* backend, CurlMultiRequest* request) {
+static CURLcode add_pending_transfer(CurlMultiBackend* backend, CurlMultiRequest* request) {
     CurlMultiTransfer* transfer =
         (CurlMultiTransfer*)mem_calloc(1, sizeof(CurlMultiTransfer), MEM_CAT_NETWORK);
-    if (!transfer) return false;
+    if (!transfer) return CURLE_OUT_OF_MEMORY;
 
     transfer->resource = request->resource;
     transfer->request_data = request->request_data;
-    if (!byte_builder_init(&transfer->body, 0, MEM_CAT_NETWORK, true) ||
-        !configure_transfer(transfer)) {
+    transfer->easy = request->easy;
+    transfer->complete_easy = request->complete_easy;
+    if (!transfer->easy && (!byte_builder_init(&transfer->body, 0, MEM_CAT_NETWORK, true) ||
+        !configure_transfer(transfer))) {
         transfer_free(transfer);
-        return false;
+        return CURLE_FAILED_INIT;
     }
 
+    curl_easy_setopt(transfer->easy, CURLOPT_PRIVATE, transfer);
     CURLMcode code = curl_multi_add_handle(backend->multi, transfer->easy);
     if (code != CURLM_OK) {
         log_error("curl-multi: failed to add easy handle: %s", curl_multi_strerror(code));
         set_resource_error(request->resource, curl_multi_strerror(code));
         transfer_free(transfer);
-        return false;
+        return code == CURLM_OUT_OF_MEMORY ? CURLE_OUT_OF_MEMORY : CURLE_FAILED_INIT;
     }
 
     pthread_mutex_lock(&backend->mutex);
     backend->active_count++;
     pthread_cond_broadcast(&backend->cond);
     pthread_mutex_unlock(&backend->mutex);
-    return true;
+    return CURLE_OK;
+}
+
+static void fail_pending_request(CurlMultiBackend* backend, CurlMultiRequest* request,
+                                 CURLcode result) {
+    if (request->complete_easy) {
+        request->complete_easy(request->request_data, result);
+    } else if (backend->callback) {
+        backend->callback(request->request_data, false, backend->callback_data);
+    }
 }
 
 static void drain_pending_requests(CurlMultiBackend* backend) {
@@ -371,11 +384,8 @@ static void drain_pending_requests(CurlMultiBackend* backend) {
 
         if (!request) break;
 
-        if (!add_pending_transfer(backend, request)) {
-            if (backend->callback) {
-                backend->callback(request->request_data, false, backend->callback_data);
-            }
-        }
+        CURLcode result = add_pending_transfer(backend, request);
+        if (result != CURLE_OK) fail_pending_request(backend, request, result);
         request_free(request);
     }
 }
@@ -391,8 +401,7 @@ static void reap_completed_transfers(CurlMultiBackend* backend) {
         if (!transfer) continue;
 
         curl_multi_remove_handle(backend->multi, transfer->easy);
-        bool success = finish_transfer(transfer, msg->data.result);
-        complete_request(backend, transfer, success);
+        complete_request(backend, transfer, msg->data.result);
         transfer_free(transfer);
     }
 }
@@ -487,16 +496,12 @@ void curl_multi_backend_destroy(CurlMultiBackend* backend) {
     log_debug("curl-multi: backend destroyed");
 }
 
-bool curl_multi_backend_submit(CurlMultiBackend* backend,
-                               struct NetworkResource* resource,
-                               void* request_data) {
-    if (!backend || !resource) return false;
-
+static bool submit_request(CurlMultiBackend* backend, const CurlMultiRequest& entry) {
+    if (!backend) return false;
     CurlMultiRequest* request =
         (CurlMultiRequest*)mem_calloc(1, sizeof(CurlMultiRequest), MEM_CAT_NETWORK);
     if (!request) return false;
-    request->resource = resource;
-    request->request_data = request_data;
+    *request = entry;
 
     pthread_mutex_lock(&backend->mutex);
     if (backend->shutdown_flag) {
@@ -514,6 +519,17 @@ bool curl_multi_backend_submit(CurlMultiBackend* backend,
     }
     if (!ok) request_free(request);
     return ok;
+}
+
+bool curl_multi_backend_submit(CurlMultiBackend* backend,
+                               struct NetworkResource* resource,
+                               void* request_data) {
+    return resource && submit_request(backend, {resource, request_data, nullptr, nullptr});
+}
+
+bool curl_multi_backend_submit_easy(CurlMultiBackend* backend, CURL* easy,
+                                    CurlMultiEasyCompletion complete, void* request_data) {
+    return easy && complete && submit_request(backend, {nullptr, request_data, easy, complete});
 }
 
 bool curl_multi_backend_cancel(CurlMultiBackend* backend, void* request_data) {
@@ -570,9 +586,7 @@ void curl_multi_backend_shutdown(CurlMultiBackend* backend) {
     if (cancelled) {
         for (int i = 0; i < cancelled->length; i++) {
             CurlMultiRequest* request = (CurlMultiRequest*)cancelled->data[i];
-            if (backend->callback) {
-                backend->callback(request->request_data, false, backend->callback_data);
-            }
+            fail_pending_request(backend, request, CURLE_ABORTED_BY_CALLBACK);
             request_free(request);
         }
         arraylist_free(cancelled);

@@ -503,6 +503,8 @@ typedef struct FontFaceDesc {
     FontFaceUnicodeRange* unicode_ranges; // NULL means the full Unicode range
     int           unicode_range_count;
     bool          has_pending_sources; // the host will publish additional downloaded sources
+    uint64_t      definition;     // opaque identity for a host-owned face revision
+    bool          explicitly_loaded; // source decoded by the host's explicit font loading API
 } FontFaceDesc;
 
 // register a font face descriptor (called by Radiant after parsing @font-face).
@@ -511,6 +513,7 @@ typedef struct FontFaceDesc {
 // returns true on success.
 bool font_face_register(FontContext* ctx, const FontFaceDesc* desc);
 bool font_face_family_registered(FontContext* ctx, const char* family);
+bool font_face_definition_is_loaded(const FontContext* ctx, uint64_t definition);
 
 // find the best-matching registered font face for a given style.
 // returns NULL if no registered face matches. does NOT load the font;

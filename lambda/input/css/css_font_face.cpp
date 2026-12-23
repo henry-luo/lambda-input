@@ -687,6 +687,18 @@ CssFontFaceDescriptor* css_parse_font_face_content(const char* content, Pool* po
     return descriptor;
 }
 
+CssFontFaceDescriptor* css_parse_font_face_rule(CssRule* rule, Pool* pool) {
+    if (!rule || rule->type != CSS_RULE_FONT_FACE) return nullptr;
+    CssFontFaceDescriptor* face = css_parse_font_face_content(rule->data.generic_rule.content, pool);
+    if (!face) return nullptr;
+    // Downloads and the font registry may retain the identity after the rule is detached.
+    static uint64_t next_revision = 1;
+    uint64_t& revision = rule->data.generic_rule.font_face_revision;
+    if (!revision) revision = __atomic_fetch_add(&next_revision, 1, __ATOMIC_RELAXED);
+    face->definition = revision;
+    return face;
+}
+
 CssFontFaceDescriptor** css_extract_font_faces(CssStylesheet* stylesheet,
                                                 const char* base_path,
                                                 Pool* pool,
@@ -727,20 +739,9 @@ CssFontFaceDescriptor** css_extract_font_faces(CssStylesheet* stylesheet,
     // Second pass: parse each @font-face rule
     int idx = 0;
     for (size_t i = 0; i < stylesheet->rule_count && idx < count; i++) {
-        CssRule* rule = stylesheet->rules[i];
-        if (!rule || rule->type != CSS_RULE_FONT_FACE) {
-            continue;
-        }
-
-        const char* content = rule->data.generic_rule.content;
-        if (!content) {
-            continue;
-        }
-
-        CssFontFaceDescriptor* descriptor = css_parse_font_face_content(content, pool);
+        CssFontFaceDescriptor* descriptor = css_parse_font_face_rule(stylesheet->rules[i], pool);
         if (descriptor) {
             css_font_face_resolve_sources(descriptor, base_path, pool);
-
             result[idx++] = descriptor;
         }
     }

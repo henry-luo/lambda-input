@@ -36,6 +36,7 @@ typedef struct CssFontFaceDescriptor {
     CssEnum font_display;        // auto, block, swap, fallback, optional
     CssFontFaceUnicodeRange* unicode_ranges; // CSS unicode-range descriptor
     int unicode_range_count;
+    uint64_t definition;         // revision of the font-face declaration
 } CssFontFaceDescriptor;
 
 void css_font_face_resolve_sources(CssFontFaceDescriptor* descriptor, const char* base_path, Pool* pool);
@@ -49,6 +50,7 @@ void css_font_face_resolve_sources(CssFontFaceDescriptor* descriptor, const char
  * @return Parsed font face descriptor, or NULL on error
  */
 CssFontFaceDescriptor* css_parse_font_face_content(const char* content, Pool* pool);
+CssFontFaceDescriptor* css_parse_font_face_rule(CssRule* rule, Pool* pool);
 
 /**
  * Resolve relative URL against base path

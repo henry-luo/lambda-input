@@ -1491,6 +1491,7 @@ typedef struct CssRule {
         struct {
             const char* name;       // e.g. "font-face", "keyframes"
             const char* content;    // Raw content inside the at-rule
+            uint64_t font_face_revision; // assigned when a font face is extracted
         } generic_rule; // For @font-face, @keyframes, etc.
 
         CssPropertyRegistration property_rule;

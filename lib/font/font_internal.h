@@ -284,6 +284,8 @@ typedef struct FontFaceEntry {
     FontHandle* loaded_handle;
     bool        has_pending_sources;
     FontFaceLoadState load_state;
+    uint64_t definition;
+    bool        explicitly_loaded;
 } FontFaceEntry;
 
 // ============================================================================

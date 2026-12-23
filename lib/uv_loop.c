@@ -30,6 +30,8 @@ static bool g_host_owned = false;
 static THREAD_LOCAL unsigned g_shared_loop_depth = 0;
 static atomic_uint g_host_leases = 0;
 static atomic_bool g_loop_closing = false;
+static atomic_uint_fast64_t g_loop_generation = 1;
+static atomic_uint g_async_senders = 0;
 
 void lambda_uv_set_host_owned(bool owned) {
     g_host_owned = owned;
@@ -73,7 +75,21 @@ static bool lambda_uv_begin_cleanup(void) {
         log_error("uv_loop: cleanup refused while a host lease remains");
         return false;
     }
+    // Prevent an in-flight worker wake from racing libuv handle cleanup or abandon.
+    while (atomic_load(&g_async_senders)) uv_sleep(1);
     return true;
+}
+
+uint64_t lambda_uv_generation(void) {
+    return atomic_load(&g_loop_generation);
+}
+
+bool lambda_uv_async_send(uv_async_t* handle, uint64_t generation) {
+    atomic_fetch_add(&g_async_senders, 1);
+    bool sent = !atomic_load(&g_loop_closing) && generation == lambda_uv_generation() &&
+        uv_async_send(handle) == 0;
+    atomic_fetch_sub(&g_async_senders, 1);
+    return sent;
 }
 
 static void drain_task_checkpoint(LambdaUvLoop* state) {
@@ -320,6 +336,7 @@ void lambda_uv_cleanup(void) {
     lambda_uv_run_loop(g_loop, UV_RUN_DEFAULT);
 
     uv_loop_close(g_loop);
+    atomic_fetch_add(&g_loop_generation, 1);
     mem_free(g_loop);
     g_loop = NULL;
     g_default.loop = NULL;
@@ -336,6 +353,7 @@ void lambda_uv_abandon(void) {
 
     // A signal-aborted JS run can leave libuv queues half-mutated; walking or
     // closing handles would re-enter corrupted queue links during recovery.
+    atomic_fetch_add(&g_loop_generation, 1);
     mem_free(g_loop);
     g_loop = NULL;
     g_default.loop = NULL;

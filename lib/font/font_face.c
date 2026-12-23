@@ -25,7 +25,8 @@ static bool font_face_equal_string(const char* a, const char* b) {
 }
 
 static bool font_face_same_resource(const FontFaceEntry* entry, const FontFaceDesc* desc) {
-    if (entry->weight != desc->weight || entry->slant != desc->slant ||
+    if (entry->definition != desc->definition || entry->weight != desc->weight ||
+        entry->slant != desc->slant ||
         entry->has_pending_sources != desc->has_pending_sources ||
         entry->source_count != desc->source_count ||
         entry->unicode_range_count != desc->unicode_range_count) return false;
@@ -56,6 +57,7 @@ bool font_face_register(FontContext* ctx, const FontFaceDesc* desc) {
         if (str_icmp_cstr(entry->family, desc->family) != 0) continue;
         if (last_family < 0) last_family = i;
         if (!font_face_same_resource(entry, desc)) continue;
+        entry->explicitly_loaded |= desc->explicitly_loaded;
 
         // generated math repeatedly references the same font URLs. Reuse the
         // resource and its loaded handle while preserving last-rule precedence.
@@ -96,6 +98,8 @@ bool font_face_register(FontContext* ctx, const FontFaceDesc* desc) {
     entry->loaded_handle = NULL;
     entry->has_pending_sources = desc->has_pending_sources;
     entry->load_state = FONT_FACE_UNLOADED;
+    entry->definition = desc->definition;
+    entry->explicitly_loaded = desc->explicitly_loaded;
 
     // copy sources
     if (desc->source_count > 0 && desc->sources) {
@@ -143,6 +147,17 @@ bool font_face_register(FontContext* ctx, const FontFaceDesc* desc) {
              desc->family, (int)desc->weight, (int)desc->slant, desc->source_count,
              desc->unicode_range_count);
     return true;
+}
+
+bool font_face_definition_is_loaded(const FontContext* ctx, uint64_t definition) {
+    if (!ctx || !definition) return false;
+    // The face can have separate entries for its original and downloaded sources.
+    for (int i = ctx->face_descriptor_count - 1; i >= 0; i--) {
+        FontFaceEntry* entry = ctx->face_descriptors[i];
+        if (entry->definition == definition && (entry->loaded_handle || entry->explicitly_loaded))
+            return true;
+    }
+    return false;
 }
 
 int font_face_slant_distance(FontSlant a, FontSlant b) {
@@ -243,6 +258,8 @@ const FontFaceDesc* font_face_find(FontContext* ctx, const FontStyleDesc* style)
     desc.unicode_ranges = entry->unicode_ranges;
     desc.unicode_range_count = entry->unicode_range_count;
     desc.has_pending_sources = entry->has_pending_sources;
+    desc.definition = entry->definition;
+    desc.explicitly_loaded = entry->explicitly_loaded;
 
     int n = entry->source_count;
     if (n > 16) n = 16;
@@ -280,6 +297,8 @@ int font_face_list(FontContext* ctx, const char* family,
         d->unicode_ranges = entry->unicode_ranges;
         d->unicode_range_count = entry->unicode_range_count;
         d->has_pending_sources = entry->has_pending_sources;
+        d->definition = entry->definition;
+        d->explicitly_loaded = entry->explicitly_loaded;
 
         int n = entry->source_count;
         if (n > 16) n = 16;

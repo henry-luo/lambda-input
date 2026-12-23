@@ -1803,6 +1803,10 @@ static bool css_evaluate_container_part(CssEngine* engine, DomElement* target,
     const char* name = nullptr;
     CssContainerConditionContext context = {engine, nullptr, scratch, 0, false};
     if (!css_discover_container_part(&context, &query, &name)) return false;
+    // only a supported query can depend on layout. Remember it even during
+    // the initial cascade, before the renderer supplies a container provider.
+    engine->container_dependencies = true;
+    if (!engine->container_provider) return false;
     CssContainerMetrics box = {};
     if (!engine->container_provider(engine->container_context, target, name, context.axes, &box) ||
         !box.identity || !isfinite(box.width) || !isfinite(box.height)) return false;
@@ -1824,10 +1828,13 @@ static bool css_container_read_query(void* data, CssConditionSpan query) {
 }
 
 bool css_evaluate_container_query(CssEngine* engine, DomElement* target, const char* condition) {
-    if (engine) engine->container_dependencies = true;
-    if (!engine || !target || !condition || !engine->container_provider) return false;
+    if (!engine || !target || !condition ||
+        (!engine->container_provider && engine->container_dependencies)) return false;
     Pool* scratch = mem_pool_create(nullptr, MEM_ROLE_TEMP, "css.container_query.scratch");
-    if (!scratch) return false;
+    if (!scratch) {
+        engine->container_dependencies = true;
+        return false;
+    }
     CssContainerListContext context = {engine, target, scratch};
     bool result = css_condition_list_any(&context, css_container_read_query, {condition, strlen(condition)});
     mem_pool_destroy(scratch);
