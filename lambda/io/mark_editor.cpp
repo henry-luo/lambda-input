@@ -23,7 +23,7 @@ void element_dom_map_insert(HashMap* map, Element* elem, DomElement* dom_elem);
 // The fat DOM node a UI child would be embedded in. Pointer arithmetic only:
 // the node header in front of the child may be read only once the storage is
 // known to hold a node.
-static const void* mark_editor_ui_node_storage(Item child) {
+static DomNode* mark_editor_ui_node_storage(Item child) {
     TypeId type_id = get_type_id(child);
     if (type_id == LMD_TYPE_ELEMENT && child.element) {
         return element_to_dom_element(child.element);
@@ -33,25 +33,6 @@ static const void* mark_editor_ui_node_storage(Item child) {
         return s ? string_to_dom_text(s) : nullptr;
     }
     return nullptr;
-}
-
-// Reads the node header in front of `child`; the caller must know the child is
-// node-backed (see mark_editor_ui_node_storage).
-static bool mark_editor_is_ui_dom_node(Item child) {
-    TypeId type_id = get_type_id(child);
-    if (type_id == LMD_TYPE_ELEMENT && child.element) {
-        DomElement* elem = element_to_dom_element(child.element);
-        return elem && elem->node_type == DOM_NODE_ELEMENT &&
-            !elem->is_synthetic() && dom_element_to_element(elem) == child.element;
-    }
-    if (type_id == LMD_TYPE_STRING) {
-        String* s = child.get_safe_string();
-        if (!s) return false;
-        DomText* text = string_to_dom_text(s);
-        return text && text->node_type == DOM_NODE_TEXT &&
-            text->native_string == s;
-    }
-    return false;
 }
 
 static DomElement* mark_editor_lookup_ui_element_child(DomElement* parent,
@@ -221,7 +202,6 @@ MarkEditor::MarkEditor(Input* input, EditMode mode)
 
 MarkEditor::MarkEditor(DomDocument* document, EditMode mode)
     : MarkEditor(document->input, mode) {
-    set_ui_node_arena(document->node_arena);
     ui_document_ = document;
 }
 
@@ -1316,20 +1296,26 @@ bool MarkEditor::reserve_children(List* list, int64_t dense_length) {
 }
 
 bool MarkEditor::owns_ui_node_storage(const void* storage) const {
-    return storage && (arena_owns(arena_, storage) ||
+    // a non-UI editor can still import from an explicitly registered UI result arena.
+    return storage && ((ui_mode_ && arena_owns(arena_, storage)) ||
         (ui_node_arena_ && arena_owns(ui_node_arena_, storage)));
 }
 
 Item MarkEditor::import_child(Item child, bool preserve_ui_nodes) {
-    // keep a live UI node by identity only when its storage is one this editor
-    // vouches for; reading a node header in front of a GC object would read
-    // garbage and could leave a GC pointer in the document (D5.5.2)
-    const void* storage = mark_editor_ui_node_storage(child);
-    bool registered = ui_document_ && dom_node_registry_owns(ui_document_, (DomNode*)storage);
-    // adoption retains the source document; copying its registered node would duplicate DOM identity.
-    if ((ui_mode_ || preserve_ui_nodes) &&
-        (registered || owns_ui_node_storage(storage)) &&
-        mark_editor_is_ui_dom_node(child)) return child;
+    if (ui_mode_ || preserve_ui_nodes) {
+        DomNode* node = mark_editor_ui_node_storage(child);
+        // a document arena mixes plain Mark values (including comments) with live
+        // nodes. Only the registry proves a prefix belongs to this document,
+        // including adopted nodes. UI result trees can precede a document.
+        if (node && (ui_document_ ? dom_node_registry_owns(ui_document_, node)
+                                  : owns_ui_node_storage(node))) {
+            if (get_type_id(child) == LMD_TYPE_ELEMENT) {
+                if (node->is_element() && !node->as_element()->is_synthetic()) return child;
+            } else if (node->is_text() && node->as_text()->native_string == child.get_safe_string()) {
+                return child;
+            }
+        }
+    }
     // retained template children may be projection handles; preserve live UI identity
     // before recursively inspecting their backing as a plain Mark subtree (D5.5.2).
     if (builder_->is_in_arena(child)) return child;

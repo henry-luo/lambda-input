@@ -1099,6 +1099,8 @@ struct ShadowStyle {
     lam::Up<DomElement> host;
     lam::Own<DomElement> root;
     lam::Up<CssStylesheet> inline_stylesheet;
+    // an unexposed parse may survive disconnection without a live sheet association.
+    lam::Up<CssStylesheet> detached_stylesheet;
     int64_t source_position; // one plus the declaration's parsed child index
     bool closed : 1;
     bool delegates_focus : 1;
