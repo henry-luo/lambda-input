@@ -486,6 +486,131 @@ TEST_F(ModelInputTest, SceneAssetGlbOwnsBinaryGeometryAndPreservesUvOrientation)
     EXPECT_DOUBLE_EQ(geometry.get_attr("uvs").asArray().get(1).asFloat(),0.25);
 }
 
+TEST_F(ModelInputTest, SceneAssetGlbDecodesBasisTexturesWithAndWithoutFallback) {
+    // two 4x4 solid-color blocks with straight alpha, encoded by Basis Universal 2.50.
+    struct Fixture {
+        const char* data;
+        bool required;
+        uint8_t left[4], right[4];
+    };
+    const Fixture fixtures[] = {
+        {"q0tUWCAyMLsNChoKAAAAAAEAAAAIAAAABAAAAAAAAAAAAAAAAQAAAAEAAAACAAAAaAAAACwAAACUAAAAJAAAAAAAAA"
+         "AAAAAAAAAAAAAAAAC4AAAAAAAAACkAAAAAAAAAIAAAAAAAAAAsAAAAAAAAAAIAKACmAQIAAwMAABAAAAAAAAAAAAB/"
+         "AwAAAAAAAAAA/////x8AAABLVFh3cml0ZXIAQmFzaXMgVW5pdmVyc2FsIDIuNTAAACi1L/0gIAEBABceAwgw5uIAAA"
+         "AAAAAAAAA3Ihn8PxR4AwAAAAAAAAAA",
+         true, {240, 24, 64, 128}, {17, 201, 224, 255}}, // UASTC + Zstandard
+        {"q0tUWCAyMLsNChoKAAAAAAEAAAAIAAAABAAAAAAAAAAAAAAAAQAAAAEAAAABAAAAaAAAADwAAACkAAAAJAAAAMgAAAAAAAAAk"
+         "QAAAAAAAABZAQAAAAAAAAIAAAAAAAAAAAAAAAAAAAA8AAAAAAAAAAIAOACjAQIAAwMAAAgIAAAAAAAAAAA/AAAAAAAAAAAA"
+         "/////0AAPw8AAAAAAAAAAP////8fAAAAS1RYd3JpdGVyAEJhc2lzIFVuaXZlcnNhbCAyLjUwAAAEAAIANQAAAAkAAAArAAAA"
+         "AAAAAAAAAAAAAAAAAQAAAAEAAAABAAAAF8CUgAEAAAAQlgDHjgFMDRgAAACEYQ8gGswwgDkBAgAAACDsM4EwBGAKAAAAAAAE"
+         "ysKeXB5UVVVV/f///wcAwUQAAAAAAADyX20AmAAAAAAAAEE6AEwACAAAAAAgDgAmAAAAAAAAEEAAIi4=",
+         false, {239, 24, 65, 128}, {18, 200, 224, 255}}, // ETC1S + BasisLZ
+    };
+    for (const auto& fixture : fixtures) {
+        SCOPED_TRACE(fixture.required);
+        size_t length = 0;
+        uint8_t* ktx2 = base64_decode(fixture.data, 0, &length);
+        ASSERT_NE(ktx2, nullptr);
+        unsigned padded = (unsigned)((length + 3) & ~(size_t)3);
+        const char* fallback = R"({"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNQcEj4DwADBAHAgChw2gAAAABJRU5ErkJggg=="},)";
+        StrBuf* json = strbuf_new();
+        strbuf_append_format(json, R"({"asset":{"version":"2.0"},"extensionsUsed":["KHR_texture_basisu"],%s
+            "buffers":[{"byteLength":%zu}],"bufferViews":[{"buffer":0,"byteLength":%zu}],
+            "images":[%s{"bufferView":0,"mimeType":"image/ktx2"}],
+            "textures":[{%s"extensions":{"KHR_texture_basisu":{"source":%u}}}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]})",
+            fixture.required ? R"("extensionsRequired":["KHR_texture_basisu"],)" : "", length, length,
+            fixture.required ? "" : fallback, fixture.required ? "" : R"("source":0,)", fixture.required ? 0 : 1);
+        while (json->length % 4) strbuf_append_char(json, ' ');
+        StrBuf* glb = strbuf_new();
+        strbuf_append_str(glb, "glTF");
+        glb_test_word(glb, 2);
+        glb_test_word(glb, (uint32_t)(28 + json->length + padded));
+        glb_test_word(glb, (uint32_t)json->length);
+        glb_test_word(glb, 0x4e4f534a);
+        strbuf_append_str_n(glb, json->str, json->length);
+        strbuf_free(json);
+        glb_test_word(glb, padded);
+        glb_test_word(glb, 0x004e4942);
+        strbuf_append_str_n(glb, (const char*)ktx2, length);
+        while (glb->length % 4) strbuf_append_char(glb, 0);
+        mem_free(ktx2);
+
+        Input* input = parse(glb->str, "scene3d-asset", "basis.glb", glb->length);
+        strbuf_free(glb);
+        ASSERT_NE(input, nullptr);
+        ASSERT_FALSE(input->parse_failed) << input->parse_error_message;
+        ElementReader texture = ElementReader(input->root).findChildElement("resources").findChildElement("texture");
+        const char* uri = texture.get_attr("src").cstring();
+        ASSERT_NE(uri, nullptr);
+        ASSERT_EQ(strstr(uri, "data:image/ktx2;base64,"), uri);
+        uint8_t* bytes = parse_data_uri(uri, nullptr, 0, &length);
+        ASSERT_NE(bytes, nullptr);
+        ImageSource source = image_source_memory(bytes, length);
+        ImageDecoded decoded = {};
+        ImageError error = {};
+        ImageStatus status = image_decode(nullptr, &source, nullptr, &decoded, &error);
+        EXPECT_EQ(status, IMAGE_OK) << error.message;
+        EXPECT_EQ(decoded.size, 128u);
+        if (decoded.size == 128) {
+            EXPECT_EQ(decoded.width, 8u);
+            EXPECT_EQ(decoded.height, 4u);
+            EXPECT_TRUE(decoded.info.has_alpha);
+            EXPECT_EQ(memcmp(decoded.pixels, fixture.left, 4), 0);
+            EXPECT_EQ(memcmp(decoded.pixels + 16, fixture.right, 4), 0);
+        }
+        image_decoded_dispose(&decoded);
+        source.length--;
+        EXPECT_NE(image_decode(nullptr, &source, nullptr, &decoded, nullptr), IMAGE_OK);
+        image_decoded_dispose(&decoded);
+        mem_free(bytes);
+    }
+}
+
+TEST_F(ModelInputTest, SceneAssetKeepsWideSparseMorphStreamsWithinBudget) {
+    const char* prefix = R"({"asset":{"version":"2.0"},
+        "buffers":[{"byteLength":20,"uri":"data:application/octet-stream;base64,AAABAAIA/z8AAIA+AAAAvwAAQD8="}],
+        "bufferViews":[{"buffer":0,"byteLength":6},{"buffer":0,"byteOffset":6,"byteLength":2},
+                       {"buffer":0,"byteOffset":8,"byteLength":12}],
+        "accessors":[{"componentType":5126,"count":16384,"type":"VEC3"},
+                     {"bufferView":0,"componentType":5123,"count":3,"type":"SCALAR"},
+                     {"componentType":5126,"count":16384,"type":"VEC3","sparse":{"count":1,
+                       "indices":{"bufferView":1,"componentType":5123},"values":{"bufferView":2}}}],
+        "nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1,"targets":[)";
+    for (unsigned targets : {33u, 86u}) {
+        SCOPED_TRACE(targets);
+        StrBuf* model = strbuf_create(prefix);
+        for (unsigned i = 0; i < targets; i++)
+            strbuf_append_str(model, i ? R"(,{"POSITION":2})" : R"({"POSITION":2})");
+        strbuf_append_str(model, "]}]}]}");
+        Input* input = parse(model->str, "scene3d-asset", "sparse.gltf");
+        strbuf_free(model);
+        ASSERT_NE(input, nullptr);
+        if (targets == 86) {
+            ASSERT_TRUE(input->parse_failed);
+            EXPECT_NE(strstr(input->parse_error_message, "morph target component budget exceeded"), nullptr);
+            continue;
+        }
+        ASSERT_FALSE(input->parse_failed) << input->parse_error_message;
+        lam::ArrayList<ElementReader> meshes;
+        model_elements(ElementReader(input->root), "mesh", &meshes);
+        ASSERT_EQ(meshes.size(), 1u);
+        auto mesh = meshes[0];
+        auto geometry = mesh.findChildElement("geometry");
+        auto positions = geometry.get_attr("morph-positions").asArray();
+        auto normals = geometry.get_attr("morph-normals").asArray();
+        int64_t size = (int64_t)targets * 16384 * 3;
+        EXPECT_EQ(positions.length(), size);
+        EXPECT_EQ(normals.length(), size);
+        EXPECT_EQ(mesh.get_attr("morph-weights").asArray().length(), targets);
+        EXPECT_DOUBLE_EQ(positions.get(size - 4).asFloat(), 0);
+        EXPECT_DOUBLE_EQ(positions.get(size - 3).asFloat(), .25);
+        EXPECT_DOUBLE_EQ(positions.get(size - 2).asFloat(), -.5);
+        EXPECT_DOUBLE_EQ(positions.get(size - 1).asFloat(), .75);
+        EXPECT_DOUBLE_EQ(normals.get(size - 1).asFloat(), 0);
+    }
+}
+
 TEST_F(ModelInputTest, GlbDocumentRetainsJsonAndOrderedInputOwnedChunks) {
     StrBuf* glb=glb_test_model(3);
     glb_test_word(glb,4);glb_test_word(glb,0x12345678);

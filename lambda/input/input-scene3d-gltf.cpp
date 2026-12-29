@@ -3,6 +3,7 @@
 #include "lib/base64.h"
 #include "lib/endian.h"
 #include "lib/url.h"
+#include "lib/image.h"
 #include "lib/mesh_uv.h"
 #include "lib/scene3d_material.h"
 #include "lib/scene3d_drawable.h"
@@ -302,7 +303,14 @@ struct Gltf {
         }
         auto name=asset_field(in,"name");if(name.isString()) a.attr(out,"name",a.text(name.cstring()));return true;
     }
-    Item embedded_image(int index, ItemReader image) {
+    Item embedded_image(int index, ItemReader image, bool basis) {
+        const char* mime = asset_field(image, "mimeType").cstring();
+        bool supported = basis ? asset_is(mime, "image/ktx2")
+                               : asset_is(mime, "image/png") || asset_is(mime, "image/jpeg");
+        if (!supported) {
+            fail("invalid embedded image MIME type");
+            return ItemNull;
+        }
         while (embedded_images.size() <= (size_t)index)
             if (!embedded_images.append(ItemNull)) {
                 fail("image table allocation failed");
@@ -312,11 +320,13 @@ struct Gltf {
         if (get_type_id(source) == LMD_TYPE_STRING) return source;
         int vi = integer(image, "bufferView");
         int length = integer(object("bufferViews", vi), "byteLength");
-        const char* mime = asset_field(image, "mimeType").cstring();
         const uint8_t* bytes;
-        if ((!asset_is(mime, "image/png") && !asset_is(mime, "image/jpeg")) ||
-                length <= 0 || !view(vi, 0, 1, length, length, &bytes)) {
+        if (length <= 0 || !view(vi, 0, 1, length, length, &bytes)) {
             fail("invalid embedded image");
+            return ItemNull;
+        }
+        if (basis && image_detect(bytes, length) != IMAGE_CODEC_KTX2) {
+            fail("invalid embedded KTX2 image");
             return ItemNull;
         }
         // the checked buffer view already supplies the bytes; share one URI across
@@ -343,7 +353,10 @@ struct Gltf {
         if(base_set<0||set<0||set>1||other_extension) return fail("texture coordinates support only TEXCOORD_0 and TEXCOORD_1");
         GltfUvTransform own;if(!transform.isNull()&&!texture_transform(transform,own)) return false;
         int ti=integer(tex,"index");if(ti<0||(size_t)ti>=asset_count(field("textures"))) return fail("texture index out of bounds");
-        auto texture=object("textures",ti);int image=integer(texture,"source");
+        auto texture=object("textures",ti);
+        auto basis=asset_field(asset_field(texture,"extensions"),"KHR_texture_basisu");
+        // a supported Basis texture takes precedence over its PNG/JPEG fallback.
+        int image=integer(basis.isNull()?texture:basis,"source");
         if(image<0||(size_t)image>=asset_count(field("images"))) return fail("image index out of bounds");
         int sampler=integer(texture,"sampler");
         if(sampler>=0&&(size_t)sampler>=asset_count(field("samplers"))) return fail("sampler index out of bounds");
@@ -354,9 +367,12 @@ struct Gltf {
             (min_filter!=9728&&min_filter!=9729&&(min_filter<9984||min_filter>9987))||
             (mag_filter!=9728&&mag_filter!=9729)) return fail("invalid texture sampler");
         auto im=object("images",image);const char* uri=asset_field(im,"uri").cstring();
+        auto mime=asset_field(im,"mimeType");
+        if(uri&&!basis.isNull()&&!mime.isNull()&&!asset_is(mime.cstring(),"image/ktx2"))
+            return fail("KHR_texture_basisu requires an image/ktx2 source");
         Item texture_node = ItemNull;
         Item texture_id = uri ? a.texture(uri, nullptr, &texture_node)
-                              : a.texture_resource(embedded_image(image, im), &texture_node);
+                              : a.texture_resource(embedded_image(image, im, !basis.isNull()), &texture_node);
         if (get_type_id(texture_id) == LMD_TYPE_NULL) return false;
         a.attr(material,key,texture_id);uv_mask|=1u<<set;
         a.attr(texture_node,"uv-set",a.number(set));
@@ -762,21 +778,30 @@ struct Gltf {
         }
         asset_geometry_columns(a,geometry,columns);a.attr(geometry,"indices",a.floats(triangles.data(),triangles.size()));
         if(target_count) {
-            lam::ArrayList<double> morph,normals;
+            auto weights=asset_field(node,"weights");if(weights.isNull()) weights=asset_field(mesh,"weights");
+            if(!weights.isNull()&&asset_count(weights)!=target_count) return fail("morph weight count mismatch");
+            const size_t target_size=vertices*3;
+            const int64_t stream_size=(int64_t)(target_count*target_size);
+            const char* semantics[]={"POSITION","NORMAL"};
+            const char* attributes[]={"morph-positions","morph-normals"};
+            Item deltas[2];
+            // write once into the destination-owned streams; implicit deltas start at zero.
+            for(unsigned k=0;k<2;k++) {
+                deltas[k]=a.ctx.builder.createNumericArray(ELEM_FLOAT64,1,&stream_size);
+                if(get_type_id(deltas[k])!=LMD_TYPE_ARRAY_NUM) return fail("morph target allocation failed");
+            }
+            lam::ArrayList<double> data;
             for(size_t t=0;t<target_count;t++) {
                 auto target=asset_at(targets,t);
                 if(!asset_field(target,"TANGENT").isNull()) return fail("morph tangent targets are not supported");
                 for(unsigned k=0;k<2;k++) {
-                    lam::ArrayList<double> data;
-                    if(!asset_field(target,k?"NORMAL":"POSITION").isNull()) {if(!components(target,k?"NORMAL":"POSITION",3,data,true)||data.size()!=vertices*3) return fail("invalid morph target");}
-                    else for(size_t i=0;i<vertices*3;i++) if(!data.append(0)) return fail("morph target allocation failed");
-                    auto& destination=k?normals:morph;for(double value:data)
-                        if(!destination.append(value)) return fail("morph target allocation failed");
+                    if(asset_field(target,semantics[k]).isNull()) continue;
+                    if(!components(target,semantics[k],3,data,true)||data.size()!=target_size) return fail("invalid morph target");
+                    auto* destination=(double*)deltas[k].array_num->data+t*target_size;
+                    memcpy(destination,data.data(),target_size*sizeof(double));
                 }
             }
-            a.attr(geometry,"morph-positions",a.floats(morph.data(),morph.size()));a.attr(geometry,"morph-normals",a.floats(normals.data(),normals.size()));
-            auto weights=asset_field(node,"weights");if(weights.isNull()) weights=asset_field(mesh,"weights");
-            if(!weights.isNull()&&asset_count(weights)!=target_count) return fail("morph weight count mismatch");
+            for(unsigned k=0;k<2;k++) a.attr(geometry,attributes[k],deltas[k]);
             // Preserve one default for each source target.
             lam::ArrayList<double> values;
             for(size_t t=0;t<target_count;t++)
@@ -913,14 +938,17 @@ bool asset_import_gltf(SceneAsset& asset,Item source,const uint8_t* binary,size_
     Gltf g(asset,source,binary,binary_length);const char* version=asset_field(asset_field(g.source,"asset"),"version").cstring();
     if(!asset_is(version,"2.0")) return g.fail("only glTF 2.0 is supported");
     static const char* supported[]={"KHR_mesh_quantization","KHR_materials_unlit","EXT_meshopt_compression",
-        "KHR_texture_transform","KHR_materials_emissive_strength","KHR_lights_punctual"};
+        "KHR_texture_transform","KHR_materials_emissive_strength","KHR_lights_punctual","KHR_texture_basisu"};
     auto known=[&](const char* extension) {
         for(const char* name:supported) if(asset_is(extension,name)) return true;
         for(const auto& spec:scene3d_extension_specs) if(asset_is(extension,spec.name)) return true;return false;
     };
     auto required=g.field("extensionsRequired");for(size_t i=0;i<asset_count(required);i++) {
         const char* extension=asset_at(required,i).cstring();
-        if(!known(extension)) return g.fail("unsupported required glTF extension");
+        if(!known(extension)) {
+            asset.ctx.addError("scene3d asset: unsupported required glTF extension '%s'",extension?extension:"(invalid)");
+            return false;
+        }
         if(asset_is(extension,"KHR_mesh_quantization")) g.quantization=true;
         if(asset_is(extension,"EXT_meshopt_compression")) g.meshopt=true;
     }

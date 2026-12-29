@@ -19,7 +19,8 @@ typedef enum ImageCodecFormat {
     IMAGE_CODEC_AVIF,
     IMAGE_CODEC_BMP,
     IMAGE_CODEC_TIFF,
-    IMAGE_CODEC_ICO
+    IMAGE_CODEC_ICO,
+    IMAGE_CODEC_KTX2
 } ImageCodecFormat;
 
 typedef enum ImageStatus {

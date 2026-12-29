@@ -51,7 +51,11 @@ static const ImageCodec image_codecs[] = {
     {{"ico", "image/x-icon", true, true, false, false, false},
      image_bitmap_probe,
      image_bitmap_decode,
-     image_bitmap_encode}};
+     image_bitmap_encode},
+    {{"ktx2", "image/ktx2", true, false, false, false, false},
+     image_ktx2_probe,
+     image_ktx2_decode,
+     NULL}};
 
 void image_context_init(ImageContext *c) {
     if (!c)
@@ -85,7 +89,7 @@ ImageSource image_source_memory(const void *data, size_t size) {
     return (ImageSource){(const uint8_t *)data, size, NULL, NULL};
 }
 const ImageCapabilities *image_codec_capabilities(ImageCodecFormat format) {
-    return &image_codecs[format >= IMAGE_CODEC_UNKNOWN && format <= IMAGE_CODEC_ICO ? format
+    return &image_codecs[format >= IMAGE_CODEC_UNKNOWN && format <= IMAGE_CODEC_KTX2 ? format
                                                                                     : IMAGE_CODEC_UNKNOWN]
                 .capabilities;
 }
@@ -123,6 +127,8 @@ ImageCodecFormat image_detect(const uint8_t *d, size_t n) {
         return IMAGE_CODEC_TIFF;
     if (n >= 4 && !read_le16(d) && read_le16(d + 2) == 1)
         return IMAGE_CODEC_ICO;
+    if (n >= 12 && !memcmp(d, "\253KTX 20\273\r\n\032\n", 12))
+        return IMAGE_CODEC_KTX2;
     // inspect major/compatible brands, excluding ftyp's minor-version word.
     for (size_t p = 0; p + 8 <= n;) {
         uint64_t length = read_be32(d + p);
@@ -674,7 +680,7 @@ static ImageStatus image_encode_run(ImageOperation *operation, const ImagePixelV
         !math_checked_mul_add(pixels->height - 1, pixels->stride, row, &span) || span > pixels->capacity ||
         options->quality < 0 || options->quality > 100)
         image_fail(&op, IMAGE_INVALID_ARGUMENT, "invalid pixel view or encoding options");
-    else if (options->format <= IMAGE_CODEC_UNKNOWN || options->format > IMAGE_CODEC_ICO)
+    else if (options->format <= IMAGE_CODEC_UNKNOWN || options->format > IMAGE_CODEC_KTX2)
         image_fail(&op, IMAGE_UNKNOWN_FORMAT, "unknown output format");
     else {
         op.format = options->format;
