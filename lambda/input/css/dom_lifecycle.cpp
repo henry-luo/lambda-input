@@ -423,7 +423,7 @@ void dom_node_set_backing_value(DomDocument* doc, DomNode* node, Item value) {
             occurrence->element = source;
             occurrence->borrowed_type = source->type == backing->type ? backing->type : nullptr;
             occurrence->borrowed_data = source->data == backing->data ? backing->data : nullptr;
-        } else if (element->occurrence_source && element->occurrence_source->numeric_attributes) {
+        } else if (element->occurrence_source && element->occurrence_source->attribute_storage) {
             auto* occurrence = element->occurrence_source.get();
             occurrence->element = nullptr;
             occurrence->borrowed_type = nullptr;

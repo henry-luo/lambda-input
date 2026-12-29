@@ -14,7 +14,13 @@
 #include "font_tables.h"
 #include "../str.h"
 #include "../generation.h"
+#include "../hashmap_helpers.h"
 #include "../memtrack.h"
+
+typedef struct FontRegisteredFamily {
+    const char* name;
+} FontRegisteredFamily;
+HASHMAP_DEFINE_ICSTRKEY(font_registered_family, FontRegisteredFamily, name)
 
 // ============================================================================
 // Register
@@ -139,6 +145,18 @@ bool font_face_register(FontContext* ctx, const FontFaceDesc* desc) {
         entry->unicode_range_count = desc->unicode_range_count;
     }
 
+    // resolution asks about membership even on cache hits. Avoid rescanning every
+    // @font-face rule retained by a long-lived document for each text run.
+    if (!ctx->face_descriptor_count) ctx->face_families = font_registered_family_new(0);
+    if (ctx->face_families) {
+        FontRegisteredFamily family = {entry->family};
+        hashmap_set(ctx->face_families, &family);
+        if (hashmap_oom(ctx->face_families)) {
+            // a partial index cannot answer a negative lookup.
+            hashmap_free(ctx->face_families);
+            ctx->face_families = NULL;
+        }
+    }
     ctx->face_descriptors[ctx->face_descriptor_count++] = entry;
     ctx->resource_generation = generation_next(ctx->resource_generation);
 
@@ -221,6 +239,10 @@ const FontFaceEntry* font_face_find_internal(FontContext* ctx, const char* famil
 
 bool font_face_family_registered(FontContext* ctx, const char* family) {
     if (!ctx || !family) return false;
+    if (ctx->face_families) {
+        FontRegisteredFamily key = {family};
+        return hashmap_get(ctx->face_families, &key) != NULL;
+    }
 
     for (int i = 0; i < ctx->face_descriptor_count; i++) {
         FontFaceEntry* entry = ctx->face_descriptors[i];
@@ -479,6 +501,10 @@ FontHandle* font_resolve_document_face_for_codepoint(FontContext* ctx,
 
 void font_face_clear(FontContext* ctx) {
     if (!ctx) return;
+    if (ctx->face_families) {
+        hashmap_free(ctx->face_families);
+        ctx->face_families = NULL;
+    }
     if (ctx->face_descriptor_count) ctx->resource_generation = generation_next(ctx->resource_generation);
 
     for (int i = 0; i < ctx->face_descriptor_count; i++) {

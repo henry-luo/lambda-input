@@ -765,6 +765,18 @@ TEST_F(FontFaceStyleTest, AutoDescriptorMatchesAsNormalRatherThanZero) {
     ASSERT_NE(face,nullptr); EXPECT_EQ(face->weight,FONT_WEIGHT_LIGHT);
 }
 
+TEST_F(FontFaceStyleTest, FamilyMembershipFollowsDocumentLifetime) {
+    register_face("Chapter", FONT_WEIGHT_NORMAL, "chapter.woff");
+    register_face("CHAPTER", FONT_WEIGHT_BOLD, "bold.woff");
+    EXPECT_TRUE(font_face_family_registered(context, "chapter"));
+    EXPECT_FALSE(font_face_family_registered(context, "Chapter Two"));
+    font_context_reset_document_fonts(context);
+    EXPECT_FALSE(font_face_family_registered(context, "Chapter"));
+    register_face("Chapter Two", FONT_WEIGHT_NORMAL, "second.woff");
+    EXPECT_TRUE(font_face_family_registered(context, "CHAPTER TWO"));
+    EXPECT_FALSE(font_face_family_registered(context, "chapter"));
+}
+
 TEST_F(FontFaceStyleTest, RepeatedRegistrationSharesResourcesAndPreservesPrecedence) {
     const char* first = "test/fixtures/fonts/FreeSans.woff";
     const char* second = "test/fixtures/fonts/FreeSerif.woff";

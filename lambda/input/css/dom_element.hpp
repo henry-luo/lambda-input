@@ -1116,7 +1116,7 @@ struct DomOccurrenceSource {
     Element* element;
     void* borrowed_type;
     void* borrowed_data;
-    Arena* numeric_attributes;
+    Arena* attribute_storage;
 };
 
 struct DomStyleRareExt {
@@ -2059,7 +2059,8 @@ DomElement* build_dom_tree_from_element(Element* element, DomDocument* document,
  */
 void dom_element_destroy(DomElement* element);
 void dom_element_release_retired_storage(DomElement* element);
-Arena* dom_element_numeric_attribute_arena(DomDocument* document, DomElement* occurrence);
+String* dom_attribute_value(DomDocument* document, class MarkBuilder* builder, StrView value);
+Arena* dom_element_attribute_arena(DomDocument* document, DomElement* occurrence);
 
 /**
  * Clear all data from a DomElement (without freeing the structure)

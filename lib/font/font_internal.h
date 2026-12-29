@@ -348,6 +348,7 @@ struct FontContext {
 
     // registered @font-face descriptors
     FontFaceEntry** face_descriptors;
+    struct hashmap* face_families;  // membership only, descriptor order still resolves ties
     int             face_descriptor_count;
     int             face_descriptor_capacity;
 

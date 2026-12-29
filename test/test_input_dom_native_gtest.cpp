@@ -64,6 +64,12 @@ TEST(InputDomNativeTest, ViewOccurrencesOwnBackingAndLeaveSourceUnchanged) {
     EXPECT_NE(dom_element_backing(first), source.element);
     EXPECT_NE(dom_element_backing(second), source.element);
     EXPECT_NE(dom_element_backing(first), dom_element_backing(second));
+    EXPECT_EQ(first->elmt.type, second->elmt.type);
+    EXPECT_NE(first->elmt.data, second->elmt.data);
+    EXPECT_NE(first->elmt.items, second->elmt.items);
+    const char* original = ElementReader(&first->elmt).get_attr("id").cstring();
+    EXPECT_NE(original, ElementReader(source.element).get_attr("id").cstring());
+    EXPECT_EQ(original, ElementReader(&second->elmt).get_attr("id").cstring());
     EXPECT_EQ(dom_element_render_source(first), source.element);
     EXPECT_EQ(dom_find_element_for_source(first, source.element), first);
     ASSERT_TRUE(first->set_attribute("id", "changed"));
@@ -79,6 +85,69 @@ TEST(InputDomNativeTest, ViewOccurrencesOwnBackingAndLeaveSourceUnchanged) {
     ASSERT_TRUE(first_child->set_attribute("id", "changed-child"));
     EXPECT_STREQ(ElementReader(child.element).get_attr("id").cstring(), "child");
     EXPECT_STREQ(ElementReader(dom_element_backing(second_child)).get_attr("id").cstring(), "child");
+    dom_document_destroy(document);
+    pool_destroy(pool);
+}
+
+TEST(InputDomNativeTest, CopiedOccurrencesReleaseBuffersOnlyAfterLastPin) {
+    Pool* pool = pool_create();
+    ASSERT_NE(pool, nullptr);
+    Input* input = Input::create(pool);
+    ASSERT_NE(input, nullptr);
+    input->ui_mode = true;
+    MarkBuilder builder(input);
+    Item source = builder.element("span").attr("title", "source").text("label").final();
+    // a named shape cannot be replaced by an anonymous transition-tree entry.
+    TypeElmt* named = elmt_clone_type_for_mutation(source.element, pool, true);
+    ASSERT_NE(named, nullptr);
+    named->has_named_shape = true;
+    DomDocument* document = dom_document_create(input);
+    ASSERT_NE(document, nullptr);
+    TypeElmt* destination = elmt_tree_root(input, builder.createName("button"), nullptr);
+    ASSERT_NE(destination, nullptr);
+    PoolStats before = {};
+    for (unsigned round = 0; round < 32; round++) {
+        DomElement* copy = build_dom_tree_from_element(source.element, document, nullptr);
+        ASSERT_NE(copy, nullptr);
+        ASSERT_NE(copy->first_child, nullptr);
+        auto* shape = (TypeElmt*)copy->elmt.type;
+        ASSERT_NE(shape, named);
+        ASSERT_NE(copy->occurrence_source, nullptr);
+        Arena* fields = copy->occurrence_source->attribute_storage;
+        ASSERT_NE(fields, nullptr);
+        EXPECT_TRUE(arena_owns(fields, shape));
+        EXPECT_TRUE(arena_owns(fields, shape->shape));
+        EXPECT_TRUE(arena_owns(fields, shape->shape->name));
+        EXPECT_TRUE(arena_owns(fields, shape->field_index));
+        EXPECT_TRUE(shape->has_named_shape);
+        // editor replay may publish this field into an Input-owned transition.
+        TypeTreeStep step = {shape->shape, nullptr, LMD_TYPE_STRING};
+        TypeMap* replayed = type_tree_follow(input, destination, &step, 1);
+        ASSERT_NE(replayed, nullptr);
+        ASSERT_NE(replayed->shape->name, shape->shape->name);
+        EXPECT_NE(copy->elmt.data, source.element->data);
+        EXPECT_TRUE(copy->first_child->node_flags & DOM_NODE_FLAG_INLINE_STRING);
+        ASSERT_TRUE(copy->set_attribute("title", "changed"));
+        DomNodeRef text = dom_node_ref(copy->first_child);
+        ASSERT_TRUE(dom_node_pin(document, text, DOM_NODE_PIN_EXTERNAL));
+        dom_node_schedule_detached(document, copy);
+        EXPECT_EQ(dom_retire_sweep(document), 0u);
+        EXPECT_STREQ(copy->get_attribute("title"), "changed");
+        ASSERT_TRUE(dom_node_unpin(document, text, DOM_NODE_PIN_EXTERNAL));
+        ArenaStats old_stats = {}, new_stats = {};
+        arena_get_stats(input->arena, &old_stats);
+        ASSERT_EQ(dom_retire_sweep(document), 2u);
+        EXPECT_STREQ(replayed->shape->name->str, "title");
+        arena_get_stats(input->arena, &new_stats);
+        // the two native nodes and the occurrence's child array are reusable.
+        EXPECT_EQ(new_stats.retire_count - old_stats.retire_count, 3u);
+        PoolStats after = {};
+        pool_get_detailed_stats(pool, &after);
+        if (round) EXPECT_EQ(after.live_bytes, before.live_bytes);
+        before = after;
+    }
+    EXPECT_STREQ(ElementReader(source.element).get_attr("title").cstring(), "source");
+    EXPECT_STREQ(source.element->items[0].get_string()->chars, "label");
     dom_document_destroy(document);
     pool_destroy(pool);
 }

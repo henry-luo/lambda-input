@@ -1035,10 +1035,10 @@ static bool dom_contract_is_permanent(const Type* type) {
     return false;
 }
 
-bool MarkBuilder::copy_dom_field(ShapeEntry* target, const ShapeEntry* source) {
+bool MarkBuilder::copy_dom_field(ShapeEntry* target, const ShapeEntry* source, TypeAlloc alloc) {
     if (source->name) {
         String* owned = createName(source->name->str, source->name->length);
-        StrView* name = (StrView*)pool_alloc(pool_, sizeof(StrView));
+        StrView* name = (StrView*)type_alloc_zeroed(alloc, sizeof(StrView));
         if (!owned || !name) return false;
         *name = {owned->chars, owned->len};
         target->name = name;
@@ -1186,7 +1186,7 @@ Type* MarkBuilder::copy_dom_contract_inner(const Type* source) {
         if (((const TypeMap*)source)->shape && !map->shape) return nullptr;
         ShapeEntry* field = map->shape;
         FOR_EACH_MAP_FIELD((const TypeMap*)source, original) {
-            if (!copy_dom_field(field, original)) return nullptr;
+            if (!copy_dom_field(field, original, type_alloc_of_pool(pool_))) return nullptr;
             field = typemap_next_field(map, field);
         }
         map->verified_contract = (TypeMap*)copy_dom_contract(map->verified_contract);
@@ -1246,6 +1246,25 @@ Type* MarkBuilder::copy_dom_contract_inner(const Type* source) {
         }
     }
     return ok ? copy : nullptr;
+}
+
+// D3.4.3 / D5.5.3. Only the field sequence is shared. Intern its names in
+// the destination before the source parser or evaluation heap can retire.
+static TypeElmt* dom_occurrence_shape(MarkBuilder* builder, TypeElmt* root, TypeElmt* source) {
+    if (!root->is_transition_shared_shape || source->ns || source->content_list ||
+            source->nominal || source->is_nominal || source->struct_name || source->js_meta ||
+            source->has_spread || source->has_named_shape) return nullptr;
+    TypeMap* shape = root;
+    FOR_EACH_MAP_FIELD(source, field) {
+        if (!field->name || field->ns || field->key_kind != NAME_KEY_STRING ||
+                field->flags || field->default_value || field->is_optional ||
+                !field->type || field->type->type_id >= LMD_TYPE_COUNT ||
+                field->type != type_info[field->type->type_id].type) return nullptr;
+        String* name = builder->createNameFromStrView(*field->name);
+        shape = type_tree_add_map_field(builder->input(), shape, name, field->type->type_id, nullptr);
+        if (!shape) return nullptr;
+    }
+    return shape->length == source->length ? (TypeElmt*)shape : nullptr;
 }
 
 template<TypeId Tag>
@@ -1356,28 +1375,47 @@ Item MarkBuilder::deep_copy_typed(lam::ItemOf<Tag> typed) {
         TypeElmt* elem_type = (TypeElmt*)elem->type;
         TypeElmt* view_type = nullptr;
         ShapeEntry* view_attr = nullptr;
+        TypeAlloc fields = type_alloc_of_pool(pool_);
+        bool shared_shape = false;
         if (copying_view_) {
             // D5.5.3 copies values without erasing nominal, qualified, or declared field contracts.
             Element* occurrence = elem_builder.final().element;
             if (!occurrence) return ItemNull;
             TypeElmt* allocated_type = (TypeElmt*)occurrence->type;
-            occurrence->type = elem_type;
-            // The destination names and contracts are copied before the sole
-            // field index is built. A preliminary index would be orphaned.
-            view_type = elmt_clone_type_for_mutation(occurrence, pool_, true, false);
-            if (!view_type) return ItemNull;
-            view_type->ns = copy_name_namespace(pool_, name_pool_, elem_type->ns);
-            view_type->struct_name = elem_type->struct_name ? pool_strdup(pool_, elem_type->struct_name) : nullptr;
-            view_type->content_list = (TypeList*)copy_dom_contract(elem_type->content_list);
-            if (elem_type->content_list && !view_type->content_list) return ItemNull;
-            view_type->name = allocated_type->name;
-            view_type->name_id = allocated_type->name_id;
+            view_type = dom_occurrence_shape(this, allocated_type, elem_type);
+            shared_shape = view_type != nullptr;
+            if (shared_shape) {
+                occurrence->type = view_type;
+            } else {
+                // only the private shape and its index follow this occurrence. Nested
+                // contracts can be shared by siblings and stay with the Input (D5.5.3).
+                if (dom_copy_document_ && ui_mode_) {
+                    fields.arena = dom_element_attribute_arena(dom_copy_document_,
+                        element_to_dom_element(occurrence));
+                    if (!fields.arena) {
+                        dom_contract_copy_failed_ = true;
+                        return ItemError;
+                    }
+                }
+                occurrence->type = elem_type;
+                view_type = elmt_clone_type_for_mutation_in(occurrence, fields, true, false);
+                if (!view_type) return ItemNull;
+                view_type->ns = copy_name_namespace(pool_, name_pool_, elem_type->ns);
+                view_type->struct_name = elem_type->struct_name ? pool_strdup(pool_, elem_type->struct_name) : nullptr;
+                view_type->content_list = (TypeList*)copy_dom_contract(elem_type->content_list);
+                if (elem_type->content_list && !view_type->content_list) return ItemNull;
+                view_type->name = allocated_type->name;
+                view_type->name_id = allocated_type->name_id;
+            }
             // runtime element fields can have no reserve metadata; the shape owns their footprint.
-            occurrence->data_cap = elem->data_cap > elem_type->byte_size
-                ? elem->data_cap : elem_type->byte_size;
+            occurrence->data_cap = view_type->byte_size;
             occurrence->data = occurrence->data_cap > 0
                 ? pool_calloc(pool_, (size_t)occurrence->data_cap) : nullptr;
             if (occurrence->data_cap > 0 && !occurrence->data) return ItemNull;
+            // reserve the known child count and wide scalar tail once. Growing an
+            // arena list leaves all of its intermediate arrays behind (D5.5.1).
+            if (elem->length && !list_grow_io((List*)occurrence, elem->length + elem->extra + 1,
+                    pool_, arena_)) return ItemNull;
             view_attr = view_type->shape;
         }
         if (elem_type->length > 0) {
@@ -1388,19 +1426,22 @@ Item MarkBuilder::deep_copy_typed(lam::ItemOf<Tag> typed) {
                 const char* name = !attr->ns && attr->name ? attr->name->str : nullptr;
                 bool namespace_text = name && ((name[0] == '_' && !strcmp(name, "__lambda_ns_uri")) ||
                     (name[0] == 'x' && xml_namespace_declaration_name(name)));
-                String* uri = namespace_text ? attr_item.get_safe_string() : nullptr;
-                if (uri) {
-                    // the destination's name pool owns the copied namespace spelling.
-                    String* interned = name_pool_create_len(name_pool_, uri->chars, uri->len);
-                    if (!interned) return ItemNull;
-                    copied_item.item = s2it(interned);
+                String* text = attr_item.get_safe_string();
+                if (text && (namespace_text || dom_copy_document_)) {
+                    // D5.5.3. Use the same immutable, destination-owned text as a DOM
+                    // write, so rebuilding an occurrence doesn't strand a second copy.
+                    String* stored = namespace_text
+                        ? name_pool_create_len(name_pool_, text->chars, text->len)
+                        : dom_attribute_value(dom_copy_document_, this, {text->chars, text->len});
+                    if (!stored) return ItemNull;
+                    copied_item.item = s2it(stored);
                 } else {
                     TypeId field_kind = get_type_id(attr_item);
                     Arena* original_arena = arena_;
                     DomDocument* document = dom_copy_document_;
                     if (document && (field_kind == LMD_TYPE_ARRAY || field_kind == LMD_TYPE_ARRAY_NUM) &&
                             dom_numeric_attribute(attr_item)) {
-                        arena_ = dom_element_numeric_attribute_arena(document,
+                        arena_ = dom_element_attribute_arena(document,
                             element_to_dom_element(elem_builder.final().element));
                         if (!arena_) {
                             arena_ = original_arena;
@@ -1415,7 +1456,7 @@ Item MarkBuilder::deep_copy_typed(lam::ItemOf<Tag> typed) {
                     arena_ = original_arena;
                 }
                 if (view_type) {
-                    if (!copy_dom_field(view_attr, attr.get())) return ItemNull;
+                    if (!shared_shape && !copy_dom_field(view_attr, attr.get(), fields)) return ItemNull;
                     set_field_value(view_attr, map_field_ptr(elem_builder.final().element->data, view_attr), copied_item);
                     view_attr = typemap_next_field(view_type, view_attr);
                 } else if (attr->name) {
@@ -1429,14 +1470,16 @@ Item MarkBuilder::deep_copy_typed(lam::ItemOf<Tag> typed) {
                 attr = lam::shape_next(elem_type, attr);
             }
         }
-        if (view_type) typemap_hash_build(view_type, pool_);
+        if (view_type && !shared_shape) typemap_hash_build_in(view_type, fields);
 
         // copy children
         for (int i = 0; i < reader.childCount(); i++) {
             ItemReader child_reader = reader.childAt(i);
             Item child = child_reader.item();
-            Item copied_child = deep_copy_internal(child);
-            elem_builder.child(copied_child);
+            // UI list insertion copies text directly into a fat DomText. A temporary
+            // string here would outlive the node in the window's input arena.
+            elem_builder.child(ui_mode_ && get_type_id(child) == LMD_TYPE_STRING
+                ? child : deep_copy_internal(child));
         }
         log_leave();
         return elem_builder.final();
