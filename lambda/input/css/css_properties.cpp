@@ -72,6 +72,12 @@ static CssPropertyCode text_emphasis_longhands[] = {
 static CssPropertyCode flex_flow_longhands[] = {
     CSS_PROPERTY_FLEX_DIRECTION, CSS_PROPERTY_FLEX_WRAP
 };
+static CssPropertyCode view_timeline_longhands[] = {
+    CSS_PROPERTY_VIEW_TIMELINE_NAME, CSS_PROPERTY_VIEW_TIMELINE_AXIS
+};
+static CssPropertyCode animation_range_longhands[] = {
+    CSS_PROPERTY_ANIMATION_RANGE_START, CSS_PROPERTY_ANIMATION_RANGE_END
+};
 static CssPropertyCode animation_longhands[] = {
     CSS_PROPERTY_ANIMATION_NAME, CSS_PROPERTY_ANIMATION_DURATION,
     CSS_PROPERTY_ANIMATION_TIMING_FUNCTION, CSS_PROPERTY_ANIMATION_DELAY,
@@ -292,6 +298,7 @@ static CssProperty property_definitions[] = {
     {CSS_PROPERTY_TEXT_SPACING_TRIM, "text-spacing-trim", PROP_TYPE_KEYWORD, PROP_INHERIT_YES, "normal", false, false, NULL, 0, validate_keyword, NULL},
     {CSS_PROPERTY_TEXT_AUTOSPACE, "text-autospace", PROP_TYPE_KEYWORD, PROP_INHERIT_YES, "normal", false, false, NULL, 0, validate_keyword, NULL},
     {CSS_PROPERTY_WHITE_SPACE, "white-space", PROP_TYPE_KEYWORD, PROP_INHERIT_YES, "normal", false, false, NULL, 0, validate_keyword, NULL},
+    {CSS_PROPERTY_WHITE_SPACE_COLLAPSE, "white-space-collapse", PROP_TYPE_KEYWORD, PROP_INHERIT_YES, "collapse", false, false, NULL, 0, validate_keyword, NULL},
     {CSS_PROPERTY_VERTICAL_ALIGN, "vertical-align", PROP_TYPE_KEYWORD, PROP_INHERIT_NO, "baseline", true, false, NULL, 0, validate_keyword, NULL},
 
     // Background Properties
@@ -384,6 +391,14 @@ static CssProperty property_definitions[] = {
     {CSS_PROPERTY_PERSPECTIVE_ORIGIN, "perspective-origin", PROP_TYPE_STRING, PROP_INHERIT_NO, "50% 50%", false, false, NULL, 0, validate_string, NULL},
 
     // Animation Properties
+    {CSS_PROPERTY_VIEW_TIMELINE, "view-timeline", PROP_TYPE_LIST, PROP_INHERIT_NO, "none", false, true, view_timeline_longhands, 2, validate_string, NULL},
+    {CSS_PROPERTY_VIEW_TIMELINE_NAME, "view-timeline-name", PROP_TYPE_LIST, PROP_INHERIT_NO, "none", false, false, NULL, 0, validate_string, NULL},
+    {CSS_PROPERTY_VIEW_TIMELINE_AXIS, "view-timeline-axis", PROP_TYPE_LIST, PROP_INHERIT_NO, "block", false, false, NULL, 0, validate_string, NULL},
+    {CSS_PROPERTY_VIEW_TIMELINE_INSET, "view-timeline-inset", PROP_TYPE_LIST, PROP_INHERIT_NO, "auto", false, false, NULL, 0, validate_string, NULL},
+    {CSS_PROPERTY_ANIMATION_TIMELINE, "animation-timeline", PROP_TYPE_LIST, PROP_INHERIT_NO, "auto", false, false, NULL, 0, validate_string, NULL},
+    {CSS_PROPERTY_ANIMATION_RANGE, "animation-range", PROP_TYPE_LIST, PROP_INHERIT_NO, "normal", false, true, animation_range_longhands, 2, validate_string, NULL},
+    {CSS_PROPERTY_ANIMATION_RANGE_START, "animation-range-start", PROP_TYPE_LIST, PROP_INHERIT_NO, "normal", false, false, NULL, 0, validate_string, NULL},
+    {CSS_PROPERTY_ANIMATION_RANGE_END, "animation-range-end", PROP_TYPE_LIST, PROP_INHERIT_NO, "normal", false, false, NULL, 0, validate_string, NULL},
     {CSS_PROPERTY_ANIMATION, "animation", PROP_TYPE_KEYWORD, PROP_INHERIT_NO, "none", false, true, animation_longhands, 8, validate_keyword, NULL},
     {CSS_PROPERTY_ANIMATION_NAME, "animation-name", PROP_TYPE_KEYWORD, PROP_INHERIT_NO, "none", false, false, NULL, 0, validate_keyword, NULL},
     {CSS_PROPERTY_ANIMATION_DURATION, "animation-duration", PROP_TYPE_TIME, PROP_INHERIT_NO, "0s", false, false, NULL, 0, validate_time, NULL},
@@ -593,6 +608,8 @@ static CssProperty property_definitions[] = {
     {CSS_PROPERTY_OVERSCROLL_BEHAVIOR, "overscroll-behavior", PROP_TYPE_KEYWORD, PROP_INHERIT_NO, "auto", false, false, NULL, 0, validate_keyword, NULL},
     {CSS_PROPERTY_OVERSCROLL_BEHAVIOR_X, "overscroll-behavior-x", PROP_TYPE_KEYWORD, PROP_INHERIT_NO, "auto", false, false, NULL, 0, validate_keyword, NULL},
     {CSS_PROPERTY_OVERSCROLL_BEHAVIOR_Y, "overscroll-behavior-y", PROP_TYPE_KEYWORD, PROP_INHERIT_NO, "auto", false, false, NULL, 0, validate_keyword, NULL},
+    {CSS_PROPERTY_RUBY_OVERHANG, "ruby-overhang", PROP_TYPE_KEYWORD, PROP_INHERIT_YES, "auto", false, false, NULL, 0, validate_keyword, NULL},
+    {CSS_PROPERTY_RUBY_MERGE, "ruby-merge", PROP_TYPE_KEYWORD, PROP_INHERIT_YES, "separate", false, false, NULL, 0, validate_keyword, NULL},
     {CSS_PROPERTY_RUBY_ALIGN, "ruby-align", PROP_TYPE_KEYWORD, PROP_INHERIT_YES, "space-around", false, false, NULL, 0, validate_keyword, NULL},
     {CSS_PROPERTY_RUBY_POSITION, "ruby-position", PROP_TYPE_KEYWORD, PROP_INHERIT_YES, "alternate", false, false, NULL, 0, validate_keyword, NULL},
     {CSS_PROPERTY_SCROLL_BEHAVIOR, "scroll-behavior", PROP_TYPE_KEYWORD, PROP_INHERIT_NO, "auto", false, false, NULL, 0, validate_keyword, NULL},
@@ -2610,12 +2627,18 @@ static bool css_grid_repeat_is_auto(const CssFunction* function) {
         (count->data.keyword == CSS_VALUE_AUTO_FILL || count->data.keyword == CSS_VALUE_AUTO_FIT);
 }
 
+bool css_grid_is_subgrid(const CssValue* value) {
+    const CssValue* first = css_space_list_count(value) ? css_space_list_item(value, 0) : nullptr;
+    return first && first->type != CSS_VALUE_TYPE_STRING && css_value_identifier_is(first, "subgrid");
+}
+
 bool css_grid_track_list_valid(const CssValue* value, bool line_names,
                                        bool repeats, bool fixed_required) {
     if (!value) return false;
     int count = value->type == CSS_VALUE_TYPE_LIST ? value->data.list.count : 1;
     if (count <= 0 || (value->type == CSS_VALUE_TYPE_LIST &&
         (!value->data.list.values || value->data.list.comma_separated))) return false;
+    bool subgrid = line_names && repeats && css_grid_is_subgrid(value);
     int auto_repeats = 0;
     if (repeats) for (int index = 0; index < count; index++) {
         const CssValue* item = value->type == CSS_VALUE_TYPE_LIST ? value->data.list.values[index] : value;
@@ -2625,11 +2648,11 @@ bool css_grid_track_list_valid(const CssValue* value, bool line_names,
     fixed_required = fixed_required || auto_repeats > 0;
     bool inside_names = false, previous_names = false;
     int tracks = 0;
-    for (int index = 0; index < count; index++) {
+    for (int index = subgrid ? 1 : 0; index < count; index++) {
         const CssValue* item = value->type == CSS_VALUE_TYPE_LIST ? value->data.list.values[index] : value;
         const char* name = css_value_identifier_name(item);
         if (name && strcmp(name, "[") == 0) {
-            if (!line_names || inside_names || previous_names) return false;
+            if (!line_names || inside_names || (previous_names && !subgrid)) return false;
             inside_names = true;
             continue;
         }
@@ -2644,6 +2667,7 @@ bool css_grid_track_list_valid(const CssValue* value, bool line_names,
                 str_ieq_cstr(name, "auto") || str_ieq_cstr(name, "span")) return false;
             continue;
         }
+        if (subgrid) return false; // the parent supplies every track size
         previous_names = false;
         const CssFunction* repeat = css_grid_repeat_function(item);
         if (repeat) {
@@ -2655,7 +2679,7 @@ bool css_grid_track_list_valid(const CssValue* value, bool line_names,
         } else if (!css_grid_track_size_valid(item, fixed_required)) return false;
         tracks++;
     }
-    return !inside_names && tracks > 0;
+    return !inside_names && (subgrid || tracks > 0);
 }
 
 static const CssValue* css_space_list_item(const CssValue* value, size_t index) {
@@ -3263,11 +3287,19 @@ static const CssPropertyKeywordSet* css_property_keyword_set(CssPropertyCode pro
         {"normal", 1, true}, {"pre", 2, true}, {"nowrap", 4, true},
         {"pre-wrap", 8, true}, {"pre-line", 16, true}, {"break-spaces", 32, true}
     };
+    static const CssKeywordSetItem collapse[] = {
+        {"collapse", 1, true}, {"preserve", 2, true}, {"preserve-breaks", 4, true}, {"break-spaces", 8, true}
+    };
+    static const CssKeywordSetItem ruby_overhang[] = {{"auto", 1, true}, {"none", 2, true}};
+    static const CssKeywordSetItem ruby_merge[] = {{"separate", 1, true}, {"merge", 2, true}, {"auto", 4, true}};
     static const CssPropertyKeywordSet sets[] = {
+        {CSS_PROPERTY_RUBY_OVERHANG, ruby_overhang, sizeof(ruby_overhang) / sizeof(*ruby_overhang), 0},
+        {CSS_PROPERTY_RUBY_MERGE, ruby_merge, sizeof(ruby_merge) / sizeof(*ruby_merge), 0},
         {CSS_PROPERTY_WEBKIT_BOX_ORIENT, orientation, sizeof(orientation) / sizeof(*orientation), 0},
         {CSS_PROPERTY_CONTAIN, containment, sizeof(containment) / sizeof(*containment), 8 | 16},
         {CSS_PROPERTY_TEXT_TRANSFORM, text_transform, sizeof(text_transform) / sizeof(*text_transform), 2 | 4 | 8},
-        {CSS_PROPERTY_WHITE_SPACE, white_space, sizeof(white_space) / sizeof(*white_space), 0}
+        {CSS_PROPERTY_WHITE_SPACE, white_space, sizeof(white_space) / sizeof(*white_space), 0},
+        {CSS_PROPERTY_WHITE_SPACE_COLLAPSE, collapse, sizeof(collapse) / sizeof(*collapse), 0}
     };
     for (const CssPropertyKeywordSet& set : sets)
         if (set.property == property) return &set;
@@ -3593,10 +3625,75 @@ bool css_shape_outside_components(const CssValue* value, const CssValue** shape,
     return true;
 }
 
+bool css_view_timeline_parts(CssPropertyCode id, const CssValue* group, CssViewTimelineParts* parts) {
+    size_t count = css_space_list_count(group);
+    if (!count || count > 4 || !parts) return false;
+    *parts = {};
+    for (size_t i = 0; i < count; i++) {
+        const CssValue* token = css_space_list_item(group, i);
+        if (!token || token->type == CSS_VALUE_TYPE_STRING || token->type == CSS_VALUE_TYPE_URL) return false;
+    }
+    const CssValue* first = css_space_list_item(group, 0);
+    if (id == CSS_PROPERTY_VIEW_TIMELINE_INSET) {
+        if (count > 2) return false;
+        for (size_t i = 0; i < 2; i++) {
+            const CssValue* inset = css_space_list_item(group, i % count);
+            if (css_value_identifier_is(inset, "auto")) continue;
+            if (!css_value_is_position_offset(inset)) return false;
+            parts->offset[i] = inset;
+        }
+        return true;
+    }
+    if (id == CSS_PROPERTY_VIEW_TIMELINE_NAME || id == CSS_PROPERTY_ANIMATION_TIMELINE ||
+        id == CSS_PROPERTY_VIEW_TIMELINE || id == CSS_PROPERTY_VIEW_TIMELINE_AXIS) {
+        if (count > (id == CSS_PROPERTY_VIEW_TIMELINE ? 2u : 1u)) return false;
+        if (id != CSS_PROPERTY_VIEW_TIMELINE_AXIS) {
+            parts->name = css_anchor_name(first);
+            if (!parts->name && !css_value_identifier_is(first, "none") &&
+                !(id == CSS_PROPERTY_ANIMATION_TIMELINE && css_value_identifier_is(first, "auto"))) return false;
+            if (!parts->name) parts->name = css_value_identifier_name(first);
+            if (count == 1) return true;
+        }
+        const CssValue* axis = css_space_list_item(group, count - 1);
+        parts->axis = css_value_identifier_name(axis);
+        return css_value_identifier_is(axis, "block") || css_value_identifier_is(axis, "inline") ||
+            css_value_identifier_is(axis, "x") || css_value_identifier_is(axis, "y");
+    }
+    if (id < CSS_PROPERTY_ANIMATION_RANGE || id > CSS_PROPERTY_ANIMATION_RANGE_END) return false;
+    static const char* const names[] = {"normal", "cover", "contain", "entry", "exit", "entry-crossing", "exit-crossing"};
+    size_t cursor = 0;
+    for (unsigned side = id == CSS_PROPERTY_ANIMATION_RANGE_END ? 1 : 0; side < 2 && cursor < count; side++) {
+        const CssValue* token = css_space_list_item(group, cursor++);
+        if (css_value_is_position_offset(token)) {
+            parts->offset[side] = token;
+        } else {
+            unsigned i = 0;
+            while (i < sizeof(names) / sizeof(*names) && !css_value_identifier_is(token, names[i])) i++;
+            if (i == sizeof(names) / sizeof(*names)) return false;
+            parts->range[side] = (CssViewRange)i;
+            if (i && cursor < count && css_value_is_position_offset(css_space_list_item(group, cursor)))
+                parts->offset[side] = css_space_list_item(group, cursor++);
+        }
+        if (id != CSS_PROPERTY_ANIMATION_RANGE) break;
+        // a lone named range extends to the end of that same range.
+        if (!side && cursor == count) parts->range[1] = parts->range[0];
+    }
+    return cursor == count;
+}
+
 bool css_property_validate_value_mode(CssPropertyCode id,
                                       const CssValue* value,
                                       bool quirks_mode) {
     if (!value) return false;
+    if (id >= CSS_PROPERTY_VIEW_TIMELINE && id <= CSS_PROPERTY_ANIMATION_RANGE_END) {
+        if (css_value_is_global_keyword(value) || css_value_contains_pending_substitution(value)) return true;
+        int count = css_value_comma_count(value);
+        for (int i = 0; i < count; i++) {
+            CssViewTimelineParts parts = {};
+            if (!css_view_timeline_parts(id, css_value_comma_at(value, i), &parts)) return false;
+        }
+        return count > 0;
+    }
     if (id == CSS_PROPERTY_COLOR_SCHEME) {
         bool dark;
         return css_value_is_global_keyword(value) || css_value_contains_pending_substitution(value) ||

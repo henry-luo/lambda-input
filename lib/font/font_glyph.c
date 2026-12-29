@@ -228,12 +228,7 @@ GlyphInfo font_get_glyph(FontHandle* handle, uint32_t codepoint) {
     // Direct array lookup — no hash computation needed.
     if (codepoint >= 32 && codepoint <= 126 && handle->ascii_advance_ready) {
         uint32_t idx = codepoint - 32;
-        if (handle->ascii_glyph_id[idx] != 0) {
-            info.id = handle->ascii_glyph_id[idx];
-            info.advance_x = handle->ascii_advance[idx];
-            info.advance_y = handle->ascii_advance_y[idx];
-            return info;
-        }
+        if (handle->ascii_glyphs[idx].id) return handle->ascii_glyphs[idx];
     }
 
     // check advance cache first
@@ -241,12 +236,7 @@ GlyphInfo font_get_glyph(FontHandle* handle, uint32_t codepoint) {
     if (cache) {
         GlyphAdvanceEntry key = {.codepoint = codepoint};
         GlyphAdvanceEntry* cached = (GlyphAdvanceEntry*)hashmap_get(cache, &key);
-        if (cached) {
-            info.id = cached->glyph_id;
-            info.advance_x = cached->advance_x;
-            info.advance_y = cached->advance_y;
-            return info;
-        }
+        if (cached) return cached->glyph;
     }
 
     // resolve codepoint → glyph index via FontTables cmap
@@ -340,21 +330,14 @@ apply_overrides:
             // advance caches are per-handle and rebuild quickly
             hashmap_clear(cache, false);
         }
-        GlyphAdvanceEntry entry = {
-            .codepoint = codepoint,
-            .glyph_id  = char_index,
-            .advance_x = info.advance_x,
-            .advance_y = info.advance_y,
-        };
+        GlyphAdvanceEntry entry = {.codepoint = codepoint, .glyph = info};
         hashmap_set(cache, &entry);
     }
 
     // Font5 §4.2: populate ASCII advance table entry
     if (codepoint >= 32 && codepoint <= 126 && char_index != 0) {
         uint32_t idx = codepoint - 32;
-        handle->ascii_advance[idx] = info.advance_x;
-        handle->ascii_advance_y[idx] = info.advance_y;
-        handle->ascii_glyph_id[idx] = char_index;
+        handle->ascii_glyphs[idx] = info;
     }
 
     return info;

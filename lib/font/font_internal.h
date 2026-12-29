@@ -109,14 +109,12 @@ struct FontHandle {
     size_t      memory_buffer_size;
     char*       file_data_path;         // key into file_data_cache for ref-count management (malloc'd)
 
-    // per-face glyph advance cache: codepoint → horizontal and vertical advances
+    // cache the complete metrics so later hits retain the ink bounds and side bearings.
     struct hashmap* advance_cache;
 
     // Font5 §4.2: direct-mapped ASCII advance table (codepoints 32–126)
     // Eliminates hashmap overhead for ~95% of glyph lookups in English text.
-    float ascii_advance[95];            // advance_x for codepoints 32–126
-    float ascii_advance_y[95];          // retain upright advances through the ASCII fast path
-    uint32_t ascii_glyph_id[95];        // glyph IDs for codepoints 32–126
+    GlyphInfo ascii_glyphs[95];
     bool  ascii_advance_ready;          // lazy init flag
 
     // per-face CoreText kerning cache: (left_cp, right_cp) → kerning value
@@ -427,9 +425,7 @@ typedef struct FontFileDataEntry {
 
 typedef struct GlyphAdvanceEntry {
     uint32_t codepoint;
-    uint32_t glyph_id;
-    float    advance_x;
-    float    advance_y;
+    GlyphInfo glyph;
 } GlyphAdvanceEntry;
 
 // ============================================================================
@@ -450,7 +446,7 @@ typedef struct CodepointFallbackEntry {
     uint32_t    codepoint;
     float       size_px;    // requested font size — same codepoint at different sizes needs different handles
     FontHandle* source_handle; // primary face whose platform fallback was resolved
-    const char* platform_fallback_family; // platform base used for control fallback
+    const char* platform_fallback_family; // UA fallback for controls and missing document glyphs
     FontHandle* handle;     // NULL = negative cache (no font has this codepoint)
 } CodepointFallbackEntry;
 

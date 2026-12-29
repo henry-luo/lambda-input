@@ -40,12 +40,15 @@ TEST_F(CssParserTest, WhiteSpaceRejectsInvalidDeclarationsBeforeTheCascade) {
         "white-space: inherit", "white-space: initial", "white-space: unset",
         "white-space: revert", "white-space: revert-layer",
         "white-space: var(--mode)", "white-space: var(--missing, pre-lines)",
+        "white-space-collapse: preserve", "white-space-collapse: collapse",
+        "white-space-collapse: preserve-breaks", "white-space-collapse: break-spaces",
     };
     const char* invalid[] = {
         "white-space: pre-lines", "white-space: unknown", "white-space: both",
         "white-space: 12px", "white-space: 0", "white-space: 'pre'",
         "white-space: pre pre", "white-space: pre, normal", "white-space: pre inherit",
         "white-space: pre / normal", "white-space: pre-lines !important",
+        "white-space-collapse: pre-wrap", "white-space-collapse: break-spaces nowrap",
     };
     for (const char* source : valid)
         EXPECT_NE(css_parse_declaration_text(source, strlen(source), pool), nullptr) << source;
@@ -1402,8 +1405,26 @@ TEST_F(CssEngineParserTest, GridAutoFlowDenseValidatesPair) {
     }
 }
 
+TEST_F(CssEngineParserTest, ViewTimelineAndRubyDeclarations) {
+    const char* valid[] = {
+        "view-timeline: --panel block, --horizontal x", "view-timeline-name: --panel",
+        "view-timeline-axis: y, inline", "view-timeline-inset: auto 2em, 10%",
+        "animation-timeline: --panel, auto, none", "animation-range: contain 100% exit calc(100% - 40px)",
+        "animation-range: entry, cover 25% 75%", "animation-range-start: entry-crossing 1px",
+        "animation-range-end: exit-crossing 50%", "ruby-overhang: none", "ruby-merge: merge", "ruby-merge: separate"
+    };
+    for (const char* text : valid) EXPECT_NE(css_parse_declaration_text(text, strlen(text), pool), nullptr) << text;
+    const char* invalid[] = {
+        "view-timeline: panel", "view-timeline-axis: horizontal", "view-timeline-inset: 1px 2px 3px",
+        "animation-timeline: panel", "animation-range: unknown 5%", "animation-range-end: contain exit",
+        "ruby-merge: merge separate", "ruby-overhang: both"
+    };
+    for (const char* text : invalid) EXPECT_EQ(css_parse_declaration_text(text, strlen(text), pool), nullptr) << text;
+}
+
 TEST_F(CssEngineParserTest, GridTrackListsValidateCompleteGrammarAndMathDomains) {
     const char* valid[] = {
+        "grid-template-rows: subgrid", "grid-template-rows: subgrid [a] [b]",
         "grid-template-columns: calc(10px + 25%) 1fr",
         "grid-template-rows: min(80px,calc(10px + 50%)) max(0px,10%)",
         "grid-auto-columns: clamp(20px,calc(10px + 10%),40px)",
@@ -1418,6 +1439,7 @@ TEST_F(CssEngineParserTest, GridTrackListsValidateCompleteGrammarAndMathDomains)
     for (const char* text : valid)
         EXPECT_NE(css_parse_declaration_text(text, strlen(text), pool), nullptr) << text;
     const char* invalid[] = {
+        "grid-template-rows: subgrid 1fr", "grid-auto-rows: subgrid", "grid-template-rows: repeat(2,subgrid)",
         "grid-template-columns: calc(1px + 1)", "grid-template-columns: calc(1s)",
         "grid-template-columns: calc(1em * 1em)", "grid-template-columns: bogus(10px)",
         "grid-template-columns: 10px 2", "grid-template-columns: -10px 1fr",

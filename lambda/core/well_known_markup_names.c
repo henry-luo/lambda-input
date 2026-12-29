@@ -652,5 +652,16 @@ const WellKnownNameRecord g_well_known_markup_names[] = {
     { { 0x318CF8EAu, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x00000288u }, 9u, 0x05u, "mask-clip" },
     { { 0xE9B6AEAFu, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x00000289u }, 9u, 0x05u, "mask-mode" },
     { { 0xCEDA8B7Fu, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x0000028Au }, 14u, 0x05u, "mask-composite" },
+    { { 0x1AEB5C42u, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x0000028Bu }, 13u, 0x05u, "ruby-overhang" },
+    { { 0x4D3F55DCu, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x0000028Cu }, 10u, 0x05u, "ruby-merge" },
+    { { 0x95844714u, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x0000028Du }, 13u, 0x05u, "view-timeline" },
+    { { 0x507E9320u, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x0000028Eu }, 18u, 0x05u, "view-timeline-name" },
+    { { 0x0F41D286u, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x0000028Fu }, 18u, 0x05u, "view-timeline-axis" },
+    { { 0x4DD6C148u, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x00000290u }, 19u, 0x05u, "view-timeline-inset" },
+    { { 0x0A499CB3u, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x00000291u }, 18u, 0x05u, "animation-timeline" },
+    { { 0xEA30B965u, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x00000292u }, 15u, 0x05u, "animation-range" },
+    { { 0x883DF564u, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x00000293u }, 21u, 0x05u, "animation-range-start" },
+    { { 0xB1D2CCFDu, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x00000294u }, 19u, 0x05u, "animation-range-end" },
+    { { 0xF971A85Bu, UINT32_MAX, 0, NAME_KEY_STRING, 0, 0x00000295u }, 20u, 0x05u, "white-space-collapse" },
 };
 const size_t g_well_known_markup_name_count = sizeof(g_well_known_markup_names) / sizeof(g_well_known_markup_names[0]);

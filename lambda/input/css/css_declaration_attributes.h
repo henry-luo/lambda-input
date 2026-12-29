@@ -441,6 +441,17 @@
     X(mask_clip) \
     X(mask_mode) \
     X(mask_composite) \
+    X(ruby_overhang) \
+    X(ruby_merge) \
+    X(view_timeline) \
+    X(view_timeline_name) \
+    X(view_timeline_axis) \
+    X(view_timeline_inset) \
+    X(animation_timeline) \
+    X(animation_range) \
+    X(animation_range_start) \
+    X(animation_range_end) \
+    X(white_space_collapse) \
     X(css_float)
 
 #define CSS_STYLE_PROPERTIES_ATTRIBUTES(X) \
@@ -1258,6 +1269,28 @@
     X(mask_mode, "mask-mode", "mask-mode") \
     X(mask_composite, "maskComposite", "mask-composite") \
     X(mask_composite, "mask-composite", "mask-composite") \
+    X(ruby_overhang, "rubyOverhang", "ruby-overhang") \
+    X(ruby_overhang, "ruby-overhang", "ruby-overhang") \
+    X(ruby_merge, "rubyMerge", "ruby-merge") \
+    X(ruby_merge, "ruby-merge", "ruby-merge") \
+    X(view_timeline, "viewTimeline", "view-timeline") \
+    X(view_timeline, "view-timeline", "view-timeline") \
+    X(view_timeline_name, "viewTimelineName", "view-timeline-name") \
+    X(view_timeline_name, "view-timeline-name", "view-timeline-name") \
+    X(view_timeline_axis, "viewTimelineAxis", "view-timeline-axis") \
+    X(view_timeline_axis, "view-timeline-axis", "view-timeline-axis") \
+    X(view_timeline_inset, "viewTimelineInset", "view-timeline-inset") \
+    X(view_timeline_inset, "view-timeline-inset", "view-timeline-inset") \
+    X(animation_timeline, "animationTimeline", "animation-timeline") \
+    X(animation_timeline, "animation-timeline", "animation-timeline") \
+    X(animation_range, "animationRange", "animation-range") \
+    X(animation_range, "animation-range", "animation-range") \
+    X(animation_range_start, "animationRangeStart", "animation-range-start") \
+    X(animation_range_start, "animation-range-start", "animation-range-start") \
+    X(animation_range_end, "animationRangeEnd", "animation-range-end") \
+    X(animation_range_end, "animation-range-end", "animation-range-end") \
+    X(white_space_collapse, "whiteSpaceCollapse", "white-space-collapse") \
+    X(white_space_collapse, "white-space-collapse", "white-space-collapse") \
     X(css_float, "cssFloat", "float")
 
 #define CSS_FONT_FACE_DESCRIPTORS_FIELDS(X) \
