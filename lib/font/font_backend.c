@@ -127,6 +127,7 @@ bool font_backend_use_ct_font(FontHandle* handle, void* ct_font_ref) {
     handle->cached_platform_metrics_ready = false;
     handle->cached_rendering_ascender_ready = false;
     handle->ascii_advance_ready = false;
+    memset(handle->ascii_glyphs, 0, sizeof(handle->ascii_glyphs));
     if (handle->advance_cache) { hashmap_free(handle->advance_cache); handle->advance_cache = NULL; }
     // fallback can replace the measurement face on a still-live handle.
     if (handle->text_measure_cache) memset(handle->text_measure_cache, 0,

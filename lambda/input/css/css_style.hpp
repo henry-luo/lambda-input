@@ -930,6 +930,18 @@ typedef enum CssPropertyCode {
     CSS_PROPERTY_MASK_MODE,
     CSS_PROPERTY_MASK_COMPOSITE,
 
+    CSS_PROPERTY_RUBY_OVERHANG,
+    CSS_PROPERTY_RUBY_MERGE,
+    CSS_PROPERTY_VIEW_TIMELINE,
+    CSS_PROPERTY_VIEW_TIMELINE_NAME,
+    CSS_PROPERTY_VIEW_TIMELINE_AXIS,
+    CSS_PROPERTY_VIEW_TIMELINE_INSET,
+    CSS_PROPERTY_ANIMATION_TIMELINE,
+    CSS_PROPERTY_ANIMATION_RANGE,
+    CSS_PROPERTY_ANIMATION_RANGE_START,
+    CSS_PROPERTY_ANIMATION_RANGE_END,
+    CSS_PROPERTY_WHITE_SPACE_COLLAPSE,
+
     // Custom Properties (CSS Variables)
     CSS_PROPERTY_CUSTOM,
 
@@ -973,6 +985,19 @@ bool css_anchor_name_contains(const CssValue* value, const char* name);
 bool css_anchor_query(const CssValue* value, CssAnchorQuery* query, int depth = 0);
 bool css_anchor_position_area(const CssValue* value, CssAnchorArea* area);
 bool css_value_contains_anchor_query(const CssValue* value);
+
+enum CssViewRange : uint8_t {
+    CSS_VIEW_NORMAL, CSS_VIEW_COVER, CSS_VIEW_CONTAIN, CSS_VIEW_ENTRY, CSS_VIEW_EXIT,
+    CSS_VIEW_ENTRY_CROSSING, CSS_VIEW_EXIT_CROSSING
+};
+struct CssViewTimelineParts {
+    const char* name;
+    const char* axis;
+    CssViewRange range[2];
+    const CssValue* offset[2];
+};
+bool css_view_timeline_parts(CssPropertyCode id, const CssValue* group, CssViewTimelineParts* parts);
+bool css_grid_is_subgrid(const CssValue* value);
 
 bool css_shape_outside_components(const CssValue* value, const CssValue** shape, CssEnum* box);
 

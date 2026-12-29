@@ -3222,6 +3222,11 @@ static void dom_element_attribute_did_remove(DomElement* element,
     } else if (strcmp(lower_name, "style") == 0) {
         dom_element_clear_inline_style_declarations(element);
         dom_element_clear_inline_declaration_block(element);
+    } else if (strcmp(lower_name, "open") == 0 && element->is_dialog_modal()) {
+        // direct attribute removal bypasses dialog.close(). End modality for
+        // selectors and top-layer focus checks before a non-modal reopen.
+        element->set_dialog_modal(false);
+        dom_top_layer_remove(element);
     }
     element->advance_style_version();
     element->set_needs_style_recompute(true);

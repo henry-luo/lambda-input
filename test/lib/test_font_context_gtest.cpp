@@ -704,6 +704,35 @@ protected:
     }
 };
 
+#ifdef __APPLE__
+TEST_F(FontFaceStyleTest, MissingDocumentGlyphUsesConfiguredPlatformFamilyAfterAuthoredFaces) {
+    register_face("Subset", FONT_WEIGHT_NORMAL, "test/fixtures/fonts/valid-001.woff2");
+    FontStyleDesc style = {};
+    style.family = "Subset";
+    style.size_px = 50.0f;
+    style.weight = FONT_WEIGHT_NORMAL;
+    FontHandle* source = font_resolve(context, &style);
+    ASSERT_NE(source, nullptr);
+    ASSERT_TRUE(font_handle_is_document_font(source));
+    ASSERT_FALSE(font_has_codepoint(source, 0x06f1));
+    // different UA families must not share the same cached fallback for this face.
+    const char* families[] = {"Times New Roman", "Arial", "Times New Roman"};
+    for (const char* family : families) {
+        style.platform_fallback_family = family;
+        FontHandle* face = font_resolve_fallback_for_codepoint(source, &style, 0x06f1);
+        ASSERT_NE(face, nullptr);
+        EXPECT_STREQ(font_handle_get_family_name(face), family);
+        font_handle_release(face);
+    }
+    style.family = "Subset, Arial";
+    FontHandle* authored = font_resolve_fallback_for_codepoint(source, &style, 0x06f1);
+    ASSERT_NE(authored, nullptr);
+    EXPECT_STREQ(font_handle_get_family_name(authored), "Arial");
+    font_handle_release(authored);
+    font_handle_release(source);
+}
+#endif
+
 TEST_F(FontFaceStyleTest, AutoDescriptorRetainsRequestedWeightsAcrossCacheAndGlyphSelection) {
     const char* path = "test/fixtures/fonts/FreeSans.woff";
     register_face("AutoFace",FONT_WEIGHT_AUTO,path);
@@ -760,6 +789,30 @@ TEST_F(FontFaceStyleTest, RepeatedRegistrationSharesResourcesAndPreservesPrecede
     const FontFaceDesc* faces[3] = {};
     EXPECT_EQ(font_face_list(context, "RepeatedFace", faces, 3), 2);
     EXPECT_EQ(arena_total_used(context->arena), warm_arena);
+}
+
+TEST_F(FontFaceStyleTest, CachedGlyphsRetainInkBoundsAndBearings) {
+    register_face("InkMetrics", FONT_WEIGHT_NORMAL, "test/fixtures/fonts/FreeSans.woff");
+    FontStyleDesc style = {};
+    style.family = "InkMetrics";
+    style.size_px = 40.0f;
+    style.weight = FONT_WEIGHT_NORMAL;
+    FontHandle* handle = font_resolve(context, &style);
+    ASSERT_NE(handle, nullptr);
+    ASSERT_NE(font_get_metrics(handle), nullptr);
+    for (uint32_t cp : {0x6au, 0xe9u}) {
+        SCOPED_TRACE(cp);
+        GlyphInfo first = font_get_glyph(handle, cp);
+        GlyphInfo second = font_get_glyph(handle, cp);
+        EXPECT_NE(first.id, 0u);
+        EXPECT_EQ(first.id, second.id);
+        EXPECT_FLOAT_EQ(first.advance_x, second.advance_x);
+        EXPECT_FLOAT_EQ(first.bearing_x, second.bearing_x);
+        EXPECT_FLOAT_EQ(first.bearing_y, second.bearing_y);
+        EXPECT_EQ(first.width, second.width);
+        EXPECT_EQ(first.height, second.height);
+    }
+    font_handle_release(handle);
 }
 
 #ifdef __APPLE__

@@ -428,14 +428,18 @@ FontHandle* font_find_codepoint_fallback(FontContext* ctx, const FontStyleDesc* 
                     ? source_handle->ct_font_ref : source_handle->ct_raster_ref;
             }
         }
+        bool control = utf_is_control(codepoint);
         if (style->platform_fallback_family && style->platform_fallback_family[0] &&
-            utf_is_control(codepoint)) {
-            // keep the UA table face for ordinary metrics, but use its platform
-            // family as the CoreText starting point for missing glyphs.
+            (control || (source_handle && source_handle->is_document_font))) {
+            // after the authored list, a subset can use the UA face's own glyphs.
+            // keep the exact source for platform substitution if both lack the glyph.
             platform_base_ref = font_platform_create_ct_font(
                 NULL, style->platform_fallback_family, style->size_px,
                 (int)style->weight, style->slant);
-            if (platform_base_ref) base_font_ref = platform_base_ref;
+            if (platform_base_ref && (control ||
+                    font_platform_get_glyph_advance(platform_base_ref, codepoint) >= 0.0f)) {
+                base_font_ref = platform_base_ref;
+            }
         }
 #endif
         char* font_path = font_platform_find_codepoint_font(
