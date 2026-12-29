@@ -1,6 +1,9 @@
 #include "input-scene3d.hpp"
 #include "input-parsers.h"
 #include "lib/base64.h"
+#include "lib/endian.h"
+#include "lib/url.h"
+#include "lib/image.h"
 #include "lib/mesh_uv.h"
 #include "lib/scene3d_material.h"
 #include "lib/scene3d_drawable.h"
@@ -50,11 +53,103 @@ struct Gltf {
     Item bone_id(unsigned skin,unsigned n) {
         char id[80];snprintf(id,sizeof(id),"asset-rig-%u-node-%u",skin,n);return a.text(id);
     }
+    bool streaming=false;
+    // a local, self-contained static mesh can borrow the BIN and gather one draw at
+    // a time. No individual view or temporary decode needs a larger allocation.
+    bool can_stream_mesh() {
+        const Url* url=(const Url*)a.ctx.input()->url;
+        if(!url||url->scheme!=URL_SCHEME_FILE||!binary||embedded_length>2*SCENE_ASSET_BUFFER_LIMIT||
+           meshopt||asset_count(field("buffers"))!=1||asset_count(field("nodes"))!=1||
+           asset_count(field("meshes"))!=1||asset_count(field("animations"))||asset_count(field("skins"))||
+           asset_count(field("materials"))>1||!asset_field(object("buffers",0),"uri").isNull()) return false;
+        auto primitives=asset_field(object("meshes",0),"primitives");
+        auto p=asset_at(primitives,0),attrs=asset_field(p,"attributes");
+        if(asset_count(primitives)!=1||integer(object("nodes",0),"mesh")!=0||integer(p,"mode",4)!=4||
+           asset_count(asset_field(p,"targets"))||!asset_field(object("nodes",0),"skin").isNull()||
+           !attrs.isMap()||attrs.asMap().size()!=(asset_field(attrs,"TEXCOORD_0").isNull()?2:3)||
+           asset_field(attrs,"POSITION").isNull()||asset_field(attrs,"NORMAL").isNull()||
+           asset_field(p,"indices").isNull()) return false;
+        size_t image_bytes=0;
+        for(size_t i=0;i<asset_count(field("images"));i++) {
+            auto im=object("images",i);
+            int vi=integer(im,"bufferView");
+            if(vi<0||!asset_field(im,"uri").isNull()) return false;
+            int bytes=integer(object("bufferViews",vi),"byteLength");
+            if(bytes<=0||(size_t)bytes>SCENE_ASSET_BUFFER_LIMIT-image_bytes) return false;
+            image_bytes+=bytes;
+        }
+        return true;
+    }
+    struct Stream {
+        const uint8_t* bytes=nullptr;
+        unsigned stride=0;
+        int count=0;
+    };
+    bool dense_stream(int index,unsigned width,Stream& stream) {
+        if(index<0||(size_t)index>=asset_count(field("accessors"))) return fail("accessor index out of bounds");
+        auto ac=object("accessors",index);
+        int vi=integer(ac,"bufferView"),offset=integer(ac,"byteOffset",0);
+        auto norm=asset_field(ac,"normalized");
+        stream.count=integer(ac,"count");
+        if(vi<0||offset<0||offset%4||stream.count<=0||!asset_field(ac,"sparse").isNull()||
+           (!norm.isNull()&&(!norm.isBool()||norm.asBool()))||integer(ac,"componentType")!=(width==1?5125:5126)||
+           !asset_is(asset_field(ac,"type").cstring(),width==1?"SCALAR":width==2?"VEC2":"VEC3"))
+            return fail("streamed mesh requires dense float attributes and unsigned 32-bit indices");
+        auto v=object("bufferViews",vi);
+        int stride=integer(v,"byteStride",width*4);
+        if(stride<(int)width*4||stride>252||stride%4||integer(v,"byteOffset",0)%4||
+           (size_t)integer(v,"byteLength")>SCENE_ASSET_BUFFER_LIMIT) return fail("invalid streamed bufferView");
+        stream.stride=stride;
+        return view(vi,offset,stream.count,width*4,stride,&stream.bytes);
+    }
+    bool stream_mesh(Item parent,ItemReader primitive,int mi,const char* id) {
+        auto attributes=asset_field(primitive,"attributes");
+        const char* keys[]={"POSITION","NORMAL","TEXCOORD_0"};
+        const char* names[]={"positions","normals","uvs"};
+        unsigned lanes=asset_field(attributes,keys[2]).isNull()?2:3;
+        Stream streams[3],indices;
+        AssetColumn columns[ASSET_COLUMN_COUNT];
+        for(unsigned k=0;k<lanes;k++) {
+            auto& col=columns[k];col.name=names[k];col.width=k==2?2:3;
+            if(!dense_stream(integer(attributes,keys[k]),col.width,streams[k])) return false;
+            if(streams[k].count!=streams[0].count) return fail("vertex attribute size mismatch");
+        }
+        if(!dense_stream(integer(primitive,"indices"),1,indices)) return false;
+        if(indices.count%3) return fail("triangle indices must be a multiple of three");
+        // bound cumulative output as well as scratch, including seams repeated across draws.
+        size_t remaining=4*SCENE_ASSET_BUFFER_LIMIT/sizeof(double);
+        if((size_t)indices.count>remaining) return fail("streamed index budget exceeded");
+        remaining-=indices.count;
+        Item group=a.element("group");a.attr(group,"id",a.text(id));
+        Item material=ElementReader(materials[mi]).get_attr("id").item();
+        auto read=[&](size_t i) {return read_le32(indices.bytes+i*indices.stride);};
+        auto emit=[&](const auto& vertices,const auto& local) {
+            size_t components=vertices.size()*(lanes==3?8:6);
+            if(components>remaining) return fail("streamed mesh output budget exceeded");
+            remaining-=components;
+            for(unsigned k=0;k<lanes;k++) {
+                auto& col=columns[k];col.values.clear();
+                if(!col.values.reserve(vertices.size()*col.width)) return fail("vertex stream allocation failed");
+                for(unsigned vertex:vertices) {
+                    auto p=streams[k].bytes+(size_t)vertex*streams[k].stride;
+                    for(unsigned j=0;j<col.width;j++) {
+                        double value=decode(p+j*4,5126,false);
+                        if(!isfinite(value)) return fail("non-finite accessor component");
+                        col.values.append(k==2&&j==1?1-value:value);
+                    }
+                }
+            }
+            return asset_emit_chunk(a,group,material,columns,local,nullptr,false);
+        };
+        if(!asset_partition_triangles(a,streams[0].count,indices.count,false,read,emit)) return false;
+        a.append(parent,group);return true;
+    }
     bool load_buffers() {
+        streaming=embedded_length>SCENE_ASSET_BUFFER_LIMIT&&can_stream_mesh();
         for(size_t i=0;i<asset_count(field("buffers"));i++) {
             auto buffer=object("buffers",i);int length=integer(buffer,"byteLength");
             const char* uri=asset_field(buffer,"uri").cstring();
-            if(length<0||(size_t)length>SCENE_ASSET_BUFFER_LIMIT) return fail("buffer byteLength must be no greater than 64 MiB");
+            if(length<0||(!streaming&&(size_t)length>SCENE_ASSET_BUFFER_LIMIT)) return fail("buffer byteLength must be no greater than 64 MiB");
             // a meshopt fallback buffer only sizes the uncompressed views; it carries no bytes.
             bool fallback=asset_field(asset_field(asset_field(buffer,"extensions"),"EXT_meshopt_compression"),"fallback").asBool();
             if(meshopt&&(fallback||(!uri&&(i!=0||!binary)))) {buffers.append({nullptr,(size_t)length});continue;}
@@ -208,7 +303,14 @@ struct Gltf {
         }
         auto name=asset_field(in,"name");if(name.isString()) a.attr(out,"name",a.text(name.cstring()));return true;
     }
-    Item embedded_image(int index, ItemReader image) {
+    Item embedded_image(int index, ItemReader image, bool basis) {
+        const char* mime = asset_field(image, "mimeType").cstring();
+        bool supported = basis ? asset_is(mime, "image/ktx2")
+                               : asset_is(mime, "image/png") || asset_is(mime, "image/jpeg");
+        if (!supported) {
+            fail("invalid embedded image MIME type");
+            return ItemNull;
+        }
         while (embedded_images.size() <= (size_t)index)
             if (!embedded_images.append(ItemNull)) {
                 fail("image table allocation failed");
@@ -218,11 +320,13 @@ struct Gltf {
         if (get_type_id(source) == LMD_TYPE_STRING) return source;
         int vi = integer(image, "bufferView");
         int length = integer(object("bufferViews", vi), "byteLength");
-        const char* mime = asset_field(image, "mimeType").cstring();
         const uint8_t* bytes;
-        if ((!asset_is(mime, "image/png") && !asset_is(mime, "image/jpeg")) ||
-                length <= 0 || !view(vi, 0, 1, length, length, &bytes)) {
+        if (length <= 0 || !view(vi, 0, 1, length, length, &bytes)) {
             fail("invalid embedded image");
+            return ItemNull;
+        }
+        if (basis && image_detect(bytes, length) != IMAGE_CODEC_KTX2) {
+            fail("invalid embedded KTX2 image");
             return ItemNull;
         }
         // the checked buffer view already supplies the bytes; share one URI across
@@ -249,7 +353,10 @@ struct Gltf {
         if(base_set<0||set<0||set>1||other_extension) return fail("texture coordinates support only TEXCOORD_0 and TEXCOORD_1");
         GltfUvTransform own;if(!transform.isNull()&&!texture_transform(transform,own)) return false;
         int ti=integer(tex,"index");if(ti<0||(size_t)ti>=asset_count(field("textures"))) return fail("texture index out of bounds");
-        auto texture=object("textures",ti);int image=integer(texture,"source");
+        auto texture=object("textures",ti);
+        auto basis=asset_field(asset_field(texture,"extensions"),"KHR_texture_basisu");
+        // a supported Basis texture takes precedence over its PNG/JPEG fallback.
+        int image=integer(basis.isNull()?texture:basis,"source");
         if(image<0||(size_t)image>=asset_count(field("images"))) return fail("image index out of bounds");
         int sampler=integer(texture,"sampler");
         if(sampler>=0&&(size_t)sampler>=asset_count(field("samplers"))) return fail("sampler index out of bounds");
@@ -260,9 +367,12 @@ struct Gltf {
             (min_filter!=9728&&min_filter!=9729&&(min_filter<9984||min_filter>9987))||
             (mag_filter!=9728&&mag_filter!=9729)) return fail("invalid texture sampler");
         auto im=object("images",image);const char* uri=asset_field(im,"uri").cstring();
+        auto mime=asset_field(im,"mimeType");
+        if(uri&&!basis.isNull()&&!mime.isNull()&&!asset_is(mime.cstring(),"image/ktx2"))
+            return fail("KHR_texture_basisu requires an image/ktx2 source");
         Item texture_node = ItemNull;
         Item texture_id = uri ? a.texture(uri, nullptr, &texture_node)
-                              : a.texture_resource(embedded_image(image, im), &texture_node);
+                              : a.texture_resource(embedded_image(image, im, !basis.isNull()), &texture_node);
         if (get_type_id(texture_id) == LMD_TYPE_NULL) return false;
         a.attr(material,key,texture_id);uv_mask|=1u<<set;
         a.attr(texture_node,"uv-set",a.number(set));
@@ -555,13 +665,7 @@ struct Gltf {
         bool drawable=topology!=SCENE_TRIANGLES;
         if(!drawable&&mode!=4&&mode!=5&&mode!=6) return fail("unsupported primitive mode (selected modes: 0, 1, 3, 4, 5, 6)");
         auto attributes=asset_field(primitive,"attributes");lam::ArrayList<double> positions;
-        if(!components(attributes,"POSITION",3,positions)||positions.empty()) return fail("invalid mesh positions");
-        size_t vertices=positions.size()/3;Item geometry=a.element("geometry"),out=a.element(scene3d_drawable_tags[topology]);
-        AssetColumn columns[ASSET_COLUMN_COUNT];columns[0].name="positions";columns[0].width=3;
-        columns[0].values=static_cast<lam::ArrayList<double>&&>(positions);
-        a.attr(out,"id",a.id("mesh",a.serial++));a.attr(geometry,"type",a.symbol("buffer"));
-        a.attr(out,"gltf-node",a.ctx.builder.createInt(node_index));
-        a.attr(out,"gltf-primitive",a.ctx.builder.createInt(primitive_index));
+
         const char* keys[]={"NORMAL","TEXCOORD_0","COLOR_0","JOINTS_0","WEIGHTS_0","TANGENT","TEXCOORD_1"};
         const char* attrs[]={"normals","uvs","colors","skin-indices","skin-weights","tangents","uvs1"};
         int si=integer(node,"skin");if(si>=0&&(size_t)si>=skins.size()) return fail("skin index out of bounds");
@@ -573,6 +677,15 @@ struct Gltf {
         bool has_normals=!asset_field(attributes,"NORMAL").isNull();
         for(unsigned set=0;set<2;set++) if(((drawable?base_uv_masks[mi]:uv_masks[mi])&(1u<<set))&&asset_field(attributes,set?"TEXCOORD_1":"TEXCOORD_0").isNull())
             return fail("material requests an absent texture coordinate set");
+        char id[80];snprintf(id,sizeof(id),"asset-node-%u-primitive-%u",node_index,primitive_index);
+        if(streaming) return stream_mesh(parent,primitive,mi,id);
+        if(!components(attributes,"POSITION",3,positions)||positions.empty()) return fail("invalid mesh positions");
+        size_t vertices=positions.size()/3;Item geometry=a.element("geometry"),out=a.element(scene3d_drawable_tags[topology]);
+        AssetColumn columns[ASSET_COLUMN_COUNT];columns[0].name="positions";columns[0].width=3;
+        columns[0].values=static_cast<lam::ArrayList<double>&&>(positions);
+        a.attr(out,"id",a.id("mesh",a.serial++));a.attr(geometry,"type",a.symbol("buffer"));
+        a.attr(out,"gltf-node",a.ctx.builder.createInt(node_index));
+        a.attr(out,"gltf-primitive",a.ctx.builder.createInt(primitive_index));
         for(unsigned k=0;k<7;k++) if(!asset_field(attributes,keys[k]).isNull()&&(k!=5||has_normals)) {
             lam::ArrayList<double> data;unsigned c,ct;if(!accessor(integer(attributes,keys[k]),data,&c,&ct)) return false;
             unsigned expected=k==1||k==6?2:k<3?3:4;
@@ -658,7 +771,6 @@ struct Gltf {
             if(triangles.empty()) return fail("mesh contains no nondegenerate triangles");
         }
         Item material=ElementReader(materials[mi]).get_attr("id").item();
-        char id[80];snprintf(id,sizeof(id),"asset-node-%u-primitive-%u",node_index,primitive_index);
         if(flat||vertices>262144||triangles.size()>1572864) {
             if(si>=0||target_count) return fail("large animated primitives exceed the native deformation budget");
             Item group=a.element("group");a.attr(group,"id",a.text(id));
@@ -666,21 +778,30 @@ struct Gltf {
         }
         asset_geometry_columns(a,geometry,columns);a.attr(geometry,"indices",a.floats(triangles.data(),triangles.size()));
         if(target_count) {
-            lam::ArrayList<double> morph,normals;
+            auto weights=asset_field(node,"weights");if(weights.isNull()) weights=asset_field(mesh,"weights");
+            if(!weights.isNull()&&asset_count(weights)!=target_count) return fail("morph weight count mismatch");
+            const size_t target_size=vertices*3;
+            const int64_t stream_size=(int64_t)(target_count*target_size);
+            const char* semantics[]={"POSITION","NORMAL"};
+            const char* attributes[]={"morph-positions","morph-normals"};
+            Item deltas[2];
+            // write once into the destination-owned streams; implicit deltas start at zero.
+            for(unsigned k=0;k<2;k++) {
+                deltas[k]=a.ctx.builder.createNumericArray(ELEM_FLOAT64,1,&stream_size);
+                if(get_type_id(deltas[k])!=LMD_TYPE_ARRAY_NUM) return fail("morph target allocation failed");
+            }
+            lam::ArrayList<double> data;
             for(size_t t=0;t<target_count;t++) {
                 auto target=asset_at(targets,t);
                 if(!asset_field(target,"TANGENT").isNull()) return fail("morph tangent targets are not supported");
                 for(unsigned k=0;k<2;k++) {
-                    lam::ArrayList<double> data;
-                    if(!asset_field(target,k?"NORMAL":"POSITION").isNull()) {if(!components(target,k?"NORMAL":"POSITION",3,data,true)||data.size()!=vertices*3) return fail("invalid morph target");}
-                    else for(size_t i=0;i<vertices*3;i++) if(!data.append(0)) return fail("morph target allocation failed");
-                    auto& destination=k?normals:morph;for(double value:data)
-                        if(!destination.append(value)) return fail("morph target allocation failed");
+                    if(asset_field(target,semantics[k]).isNull()) continue;
+                    if(!components(target,semantics[k],3,data,true)||data.size()!=target_size) return fail("invalid morph target");
+                    auto* destination=(double*)deltas[k].array_num->data+t*target_size;
+                    memcpy(destination,data.data(),target_size*sizeof(double));
                 }
             }
-            a.attr(geometry,"morph-positions",a.floats(morph.data(),morph.size()));a.attr(geometry,"morph-normals",a.floats(normals.data(),normals.size()));
-            auto weights=asset_field(node,"weights");if(weights.isNull()) weights=asset_field(mesh,"weights");
-            if(!weights.isNull()&&asset_count(weights)!=target_count) return fail("morph weight count mismatch");
+            for(unsigned k=0;k<2;k++) a.attr(geometry,attributes[k],deltas[k]);
             // Preserve one default for each source target.
             lam::ArrayList<double> values;
             for(size_t t=0;t<target_count;t++)
@@ -817,14 +938,17 @@ bool asset_import_gltf(SceneAsset& asset,Item source,const uint8_t* binary,size_
     Gltf g(asset,source,binary,binary_length);const char* version=asset_field(asset_field(g.source,"asset"),"version").cstring();
     if(!asset_is(version,"2.0")) return g.fail("only glTF 2.0 is supported");
     static const char* supported[]={"KHR_mesh_quantization","KHR_materials_unlit","EXT_meshopt_compression",
-        "KHR_texture_transform","KHR_materials_emissive_strength","KHR_lights_punctual"};
+        "KHR_texture_transform","KHR_materials_emissive_strength","KHR_lights_punctual","KHR_texture_basisu"};
     auto known=[&](const char* extension) {
         for(const char* name:supported) if(asset_is(extension,name)) return true;
         for(const auto& spec:scene3d_extension_specs) if(asset_is(extension,spec.name)) return true;return false;
     };
     auto required=g.field("extensionsRequired");for(size_t i=0;i<asset_count(required);i++) {
         const char* extension=asset_at(required,i).cstring();
-        if(!known(extension)) return g.fail("unsupported required glTF extension");
+        if(!known(extension)) {
+            asset.ctx.addError("scene3d asset: unsupported required glTF extension '%s'",extension?extension:"(invalid)");
+            return false;
+        }
         if(asset_is(extension,"KHR_mesh_quantization")) g.quantization=true;
         if(asset_is(extension,"EXT_meshopt_compression")) g.meshopt=true;
     }

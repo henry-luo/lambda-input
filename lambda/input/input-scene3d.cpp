@@ -121,43 +121,34 @@ bool asset_face_normal(const lam::ArrayList<double>& points,unsigned p,unsigned 
     double length=hypot(hypot(normal[0],normal[1]),normal[2]);if(!length) return false;
     for(unsigned axis=0;axis<3;axis++) normal[axis]/=length;return true;
 }
-void asset_static_chunks(SceneAsset& a,Item parent,Item material,AssetColumn* columns,const lam::ArrayList<double>& triangles,size_t vertex_count,bool flat) {
-    lam::ArrayList<int> remap;for(size_t i=0;i<vertex_count;i++) remap.append(-1);
-    lam::ArrayList<unsigned> vertices;lam::ArrayList<double> indices;
-    auto flush=[&]() {
-        if(indices.empty()) return;
-        Item mesh=a.element("mesh"),geometry=a.element("geometry");
-        a.attr(mesh,"id",a.id("mesh",a.serial++));a.attr(mesh,"material",material);
-        a.attr(geometry,"type",a.symbol("buffer"));asset_geometry_columns(a,geometry,columns,&vertices);
-        if(flat) {
-            Item normals = a.floats(nullptr, vertices.size() * 3);
-            if (get_type_id(normals) != LMD_TYPE_ARRAY_NUM) return;
-            auto* destination = (double*)normals.array_num->data;
-            for(size_t i=0;i<vertices.size();i+=3) {
-                double normal[3] = {};
-                asset_face_normal(columns[0].values, vertices[i], vertices[i+1], vertices[i+2], normal);
-                for (unsigned corner = 0; corner < 3; corner++) {
-                    memcpy(destination, normal, sizeof(normal));
-                    destination += 3;
-                }
+bool asset_emit_chunk(SceneAsset& a,Item parent,Item material,AssetColumn* columns,
+        const lam::ArrayList<double>& indices,const lam::ArrayList<unsigned>* vertices,bool flat) {
+    Item mesh=a.element("mesh"),geometry=a.element("geometry");
+    a.attr(mesh,"id",a.id("mesh",a.serial++));a.attr(mesh,"material",material);
+    a.attr(geometry,"type",a.symbol("buffer"));asset_geometry_columns(a,geometry,columns,vertices);
+    if(flat) {
+        Item normals = a.floats(nullptr, vertices->size() * 3);
+        if (get_type_id(normals) != LMD_TYPE_ARRAY_NUM) return false;
+        auto* destination = (double*)normals.array_num->data;
+        for(size_t i=0;i<vertices->size();i+=3) {
+            double normal[3] = {};
+            asset_face_normal(columns[0].values, (*vertices)[i], (*vertices)[i+1], (*vertices)[i+2], normal);
+            for (unsigned corner = 0; corner < 3; corner++) {
+                memcpy(destination, normal, sizeof(normal));
+                destination += 3;
             }
-            a.attr(geometry,"normals",normals);
         }
-        a.attr(geometry,"indices",a.floats(indices.data(),indices.size()));a.append(mesh,geometry);a.append(parent,mesh);
-        for(unsigned vertex:vertices) remap[vertex]=-1;
-        vertices.clear();indices.clear();
-    };
-    // preserve every triangle and UV seam while bounding each native draw's buffers.
-    for(size_t i=0;i<triangles.size();i+=3) {
-        unsigned needed=0;for(unsigned j=0;j<3;j++) if(flat||remap[(unsigned)triangles[i+j]]<0) needed++;
-        if(vertices.size()+needed>262144||indices.size()+3>1572864) flush();
-        for(unsigned j=0;j<3;j++) {
-            unsigned vertex=(unsigned)triangles[i+j];
-            if(flat||remap[vertex]<0) {remap[vertex]=(int)vertices.size();vertices.append(vertex);}
-            indices.append(remap[vertex]);
-        }
+        a.attr(geometry,"normals",normals);
     }
-    flush();
+    a.attr(geometry,"indices",a.floats(indices.data(),indices.size()));a.append(mesh,geometry);a.append(parent,mesh);
+    return !a.ctx.hasErrors();
+}
+void asset_static_chunks(SceneAsset& a,Item parent,Item material,AssetColumn* columns,const lam::ArrayList<double>& triangles,size_t vertex_count,bool flat) {
+    auto read=[&](size_t i) {return (unsigned)triangles[i];};
+    auto emit=[&](const auto& vertices,const auto& indices) {
+        return asset_emit_chunk(a,parent,material,columns,indices,&vertices,flat);
+    };
+    asset_partition_triangles(a,vertex_count,triangles.size(),flat,read,emit);
 }
 bool asset_triangulate(SceneAsset& asset,const double* p,size_t count,lam::ArrayList<unsigned>& triangles,double* out_normal) {
     if (const char* error = lam::tessellate_import_polygon(p,count,triangles,out_normal)) return asset.fail(error);

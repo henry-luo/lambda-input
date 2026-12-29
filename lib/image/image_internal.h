@@ -100,6 +100,9 @@ ImageStatus image_avif_decode(ImageOperation *, const ImageSource *, const Image
 ImageStatus image_gif_probe(ImageOperation *, const ImageSource *, ImageInfo *);
 ImageStatus image_gif_decode(ImageOperation *, const ImageSource *, const ImageDecodeOptions *,
                              ImageDecoded *);
+ImageStatus image_ktx2_probe(ImageOperation *, const ImageSource *, ImageInfo *);
+ImageStatus image_ktx2_decode(ImageOperation *, const ImageSource *, const ImageDecodeOptions *,
+                              ImageDecoded *);
 #ifdef __cplusplus
 }
 #endif

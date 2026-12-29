@@ -52,6 +52,7 @@
         "pthread",
         "image-codecs",
         "zlib",
+        "zstd",
         "archive-iconv"
       ],
       "linux": {

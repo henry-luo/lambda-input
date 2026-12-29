@@ -9,6 +9,7 @@
 #include "lib/url.h"
 #include "lib/strbuf.h"
 #include "lib/base64.h"
+#include "lib/endian.h"
 #include "lib/mem.h"
 #include "lib/image.h"
 #include "lambda/input/input-scene3d.hpp"
@@ -372,6 +373,16 @@ TEST_F(ModelInputTest, SceneAssetRemoteDependencyRequiresNetworkAuthority) {
 static void glb_test_word(StrBuf* out,uint32_t word) {
     for(unsigned i=0;i<4;i++) strbuf_append_char(out,(char)(word>>(i*8)));
 }
+// consume the JSON and leave the BIN payload for the caller to append.
+static StrBuf* glb_test_header(StrBuf* json,unsigned bytes) {
+    while(json->length%4) strbuf_append_char(json,' ');
+    StrBuf* glb=strbuf_new_cap(28+json->length+bytes+1);
+    strbuf_append_str(glb,"glTF");glb_test_word(glb,2);glb_test_word(glb,28+json->length+bytes);
+    glb_test_word(glb,json->length);glb_test_word(glb,0x4e4f534a);
+    strbuf_append_str_n(glb,json->str,json->length);strbuf_free(json);
+    glb_test_word(glb,bytes);glb_test_word(glb,0x004e4942);
+    return glb;
+}
 // `uv_key` names the second attribute, an interleaved float VEC2 holding (0.25, 0.75) at every vertex
 static StrBuf* glb_test_model(unsigned vertices,const char* uv_key="TEXCOORD_0") {
     StrBuf* json=strbuf_new();
@@ -382,11 +393,7 @@ static StrBuf* glb_test_model(unsigned vertices,const char* uv_key="TEXCOORD_0")
         "meshes":[{"primitives":[{"attributes":{"POSITION":0,"%s":1}}]}],
         "nodes":[{"mesh":0}],"extras":{"author":"fixture"},
         "extensions":{"TEST_unknown":{"note":"retained"}}})",vertices*20,vertices*20,vertices,vertices,uv_key);
-    while(json->length%4) strbuf_append_char(json,' ');
-    StrBuf* glb=strbuf_new();strbuf_append_str(glb,"glTF");glb_test_word(glb,2);
-    glb_test_word(glb,28+json->length+vertices*20);glb_test_word(glb,json->length);glb_test_word(glb,0x4e4f534a);
-    strbuf_append_str_n(glb,json->str,json->length);strbuf_free(json);
-    glb_test_word(glb,vertices*20);glb_test_word(glb,0x004e4942);
+    StrBuf* glb=glb_test_header(json,vertices*20);
     for(unsigned i=0;i<vertices;i++) {
         float values[5]={i%3==1?1.0f:0.0f,i%3==2?1.0f:0.0f,0.0f,0.25f,0.75f};
         for(float value:values) {uint32_t bits;memcpy(&bits,&value,4);glb_test_word(glb,bits);}
@@ -477,6 +484,131 @@ TEST_F(ModelInputTest, SceneAssetGlbOwnsBinaryGeometryAndPreservesUvOrientation)
     EXPECT_EQ(geometry.get_attr("positions").asArray().length(),9);
     EXPECT_DOUBLE_EQ(geometry.get_attr("positions").asArray().get(3).asFloat(),1);
     EXPECT_DOUBLE_EQ(geometry.get_attr("uvs").asArray().get(1).asFloat(),0.25);
+}
+
+TEST_F(ModelInputTest, SceneAssetGlbDecodesBasisTexturesWithAndWithoutFallback) {
+    // two 4x4 solid-color blocks with straight alpha, encoded by Basis Universal 2.50.
+    struct Fixture {
+        const char* data;
+        bool required;
+        uint8_t left[4], right[4];
+    };
+    const Fixture fixtures[] = {
+        {"q0tUWCAyMLsNChoKAAAAAAEAAAAIAAAABAAAAAAAAAAAAAAAAQAAAAEAAAACAAAAaAAAACwAAACUAAAAJAAAAAAAAA"
+         "AAAAAAAAAAAAAAAAC4AAAAAAAAACkAAAAAAAAAIAAAAAAAAAAsAAAAAAAAAAIAKACmAQIAAwMAABAAAAAAAAAAAAB/"
+         "AwAAAAAAAAAA/////x8AAABLVFh3cml0ZXIAQmFzaXMgVW5pdmVyc2FsIDIuNTAAACi1L/0gIAEBABceAwgw5uIAAA"
+         "AAAAAAAAA3Ihn8PxR4AwAAAAAAAAAA",
+         true, {240, 24, 64, 128}, {17, 201, 224, 255}}, // UASTC + Zstandard
+        {"q0tUWCAyMLsNChoKAAAAAAEAAAAIAAAABAAAAAAAAAAAAAAAAQAAAAEAAAABAAAAaAAAADwAAACkAAAAJAAAAMgAAAAAAAAAk"
+         "QAAAAAAAABZAQAAAAAAAAIAAAAAAAAAAAAAAAAAAAA8AAAAAAAAAAIAOACjAQIAAwMAAAgIAAAAAAAAAAA/AAAAAAAAAAAA"
+         "/////0AAPw8AAAAAAAAAAP////8fAAAAS1RYd3JpdGVyAEJhc2lzIFVuaXZlcnNhbCAyLjUwAAAEAAIANQAAAAkAAAArAAAA"
+         "AAAAAAAAAAAAAAAAAQAAAAEAAAABAAAAF8CUgAEAAAAQlgDHjgFMDRgAAACEYQ8gGswwgDkBAgAAACDsM4EwBGAKAAAAAAAE"
+         "ysKeXB5UVVVV/f///wcAwUQAAAAAAADyX20AmAAAAAAAAEE6AEwACAAAAAAgDgAmAAAAAAAAEEAAIi4=",
+         false, {239, 24, 65, 128}, {18, 200, 224, 255}}, // ETC1S + BasisLZ
+    };
+    for (const auto& fixture : fixtures) {
+        SCOPED_TRACE(fixture.required);
+        size_t length = 0;
+        uint8_t* ktx2 = base64_decode(fixture.data, 0, &length);
+        ASSERT_NE(ktx2, nullptr);
+        unsigned padded = (unsigned)((length + 3) & ~(size_t)3);
+        const char* fallback = R"({"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNQcEj4DwADBAHAgChw2gAAAABJRU5ErkJggg=="},)";
+        StrBuf* json = strbuf_new();
+        strbuf_append_format(json, R"({"asset":{"version":"2.0"},"extensionsUsed":["KHR_texture_basisu"],%s
+            "buffers":[{"byteLength":%zu}],"bufferViews":[{"buffer":0,"byteLength":%zu}],
+            "images":[%s{"bufferView":0,"mimeType":"image/ktx2"}],
+            "textures":[{%s"extensions":{"KHR_texture_basisu":{"source":%u}}}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]})",
+            fixture.required ? R"("extensionsRequired":["KHR_texture_basisu"],)" : "", length, length,
+            fixture.required ? "" : fallback, fixture.required ? "" : R"("source":0,)", fixture.required ? 0 : 1);
+        while (json->length % 4) strbuf_append_char(json, ' ');
+        StrBuf* glb = strbuf_new();
+        strbuf_append_str(glb, "glTF");
+        glb_test_word(glb, 2);
+        glb_test_word(glb, (uint32_t)(28 + json->length + padded));
+        glb_test_word(glb, (uint32_t)json->length);
+        glb_test_word(glb, 0x4e4f534a);
+        strbuf_append_str_n(glb, json->str, json->length);
+        strbuf_free(json);
+        glb_test_word(glb, padded);
+        glb_test_word(glb, 0x004e4942);
+        strbuf_append_str_n(glb, (const char*)ktx2, length);
+        while (glb->length % 4) strbuf_append_char(glb, 0);
+        mem_free(ktx2);
+
+        Input* input = parse(glb->str, "scene3d-asset", "basis.glb", glb->length);
+        strbuf_free(glb);
+        ASSERT_NE(input, nullptr);
+        ASSERT_FALSE(input->parse_failed) << input->parse_error_message;
+        ElementReader texture = ElementReader(input->root).findChildElement("resources").findChildElement("texture");
+        const char* uri = texture.get_attr("src").cstring();
+        ASSERT_NE(uri, nullptr);
+        ASSERT_EQ(strstr(uri, "data:image/ktx2;base64,"), uri);
+        uint8_t* bytes = parse_data_uri(uri, nullptr, 0, &length);
+        ASSERT_NE(bytes, nullptr);
+        ImageSource source = image_source_memory(bytes, length);
+        ImageDecoded decoded = {};
+        ImageError error = {};
+        ImageStatus status = image_decode(nullptr, &source, nullptr, &decoded, &error);
+        EXPECT_EQ(status, IMAGE_OK) << error.message;
+        EXPECT_EQ(decoded.size, 128u);
+        if (decoded.size == 128) {
+            EXPECT_EQ(decoded.width, 8u);
+            EXPECT_EQ(decoded.height, 4u);
+            EXPECT_TRUE(decoded.info.has_alpha);
+            EXPECT_EQ(memcmp(decoded.pixels, fixture.left, 4), 0);
+            EXPECT_EQ(memcmp(decoded.pixels + 16, fixture.right, 4), 0);
+        }
+        image_decoded_dispose(&decoded);
+        source.length--;
+        EXPECT_NE(image_decode(nullptr, &source, nullptr, &decoded, nullptr), IMAGE_OK);
+        image_decoded_dispose(&decoded);
+        mem_free(bytes);
+    }
+}
+
+TEST_F(ModelInputTest, SceneAssetKeepsWideSparseMorphStreamsWithinBudget) {
+    const char* prefix = R"({"asset":{"version":"2.0"},
+        "buffers":[{"byteLength":20,"uri":"data:application/octet-stream;base64,AAABAAIA/z8AAIA+AAAAvwAAQD8="}],
+        "bufferViews":[{"buffer":0,"byteLength":6},{"buffer":0,"byteOffset":6,"byteLength":2},
+                       {"buffer":0,"byteOffset":8,"byteLength":12}],
+        "accessors":[{"componentType":5126,"count":16384,"type":"VEC3"},
+                     {"bufferView":0,"componentType":5123,"count":3,"type":"SCALAR"},
+                     {"componentType":5126,"count":16384,"type":"VEC3","sparse":{"count":1,
+                       "indices":{"bufferView":1,"componentType":5123},"values":{"bufferView":2}}}],
+        "nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1,"targets":[)";
+    for (unsigned targets : {33u, 86u}) {
+        SCOPED_TRACE(targets);
+        StrBuf* model = strbuf_create(prefix);
+        for (unsigned i = 0; i < targets; i++)
+            strbuf_append_str(model, i ? R"(,{"POSITION":2})" : R"({"POSITION":2})");
+        strbuf_append_str(model, "]}]}]}");
+        Input* input = parse(model->str, "scene3d-asset", "sparse.gltf");
+        strbuf_free(model);
+        ASSERT_NE(input, nullptr);
+        if (targets == 86) {
+            ASSERT_TRUE(input->parse_failed);
+            EXPECT_NE(strstr(input->parse_error_message, "morph target component budget exceeded"), nullptr);
+            continue;
+        }
+        ASSERT_FALSE(input->parse_failed) << input->parse_error_message;
+        lam::ArrayList<ElementReader> meshes;
+        model_elements(ElementReader(input->root), "mesh", &meshes);
+        ASSERT_EQ(meshes.size(), 1u);
+        auto mesh = meshes[0];
+        auto geometry = mesh.findChildElement("geometry");
+        auto positions = geometry.get_attr("morph-positions").asArray();
+        auto normals = geometry.get_attr("morph-normals").asArray();
+        int64_t size = (int64_t)targets * 16384 * 3;
+        EXPECT_EQ(positions.length(), size);
+        EXPECT_EQ(normals.length(), size);
+        EXPECT_EQ(mesh.get_attr("morph-weights").asArray().length(), targets);
+        EXPECT_DOUBLE_EQ(positions.get(size - 4).asFloat(), 0);
+        EXPECT_DOUBLE_EQ(positions.get(size - 3).asFloat(), .25);
+        EXPECT_DOUBLE_EQ(positions.get(size - 2).asFloat(), -.5);
+        EXPECT_DOUBLE_EQ(positions.get(size - 1).asFloat(), .75);
+        EXPECT_DOUBLE_EQ(normals.get(size - 1).asFloat(), 0);
+    }
 }
 
 TEST_F(ModelInputTest, GlbDocumentRetainsJsonAndOrderedInputOwnedChunks) {
@@ -656,6 +788,51 @@ TEST_F(ModelInputTest, SceneAssetMissingNormalsPreservesOppositeFaces) {
     auto normals=geometry.get_attr("normals").asArray();ASSERT_EQ(normals.length(),18);
     for(unsigned vertex=0;vertex<6;vertex++) EXPECT_DOUBLE_EQ(normals.get(vertex*3+2).asFloat(),vertex<3?1:-1);
     EXPECT_EQ(geometry.get_attr("indices").asArray().length(),6);
+}
+
+TEST_F(ModelInputTest, SceneAssetStreamsLargeLocalGlbWithCheckedViews) {
+    // the last index lives above 64 MiB and addresses a vertex above the normal accessor quota.
+    const unsigned count=1048577, bytes=lambda::SCENE_ASSET_BUFFER_LIMIT+12;
+    StrBuf* json=strbuf_new();
+    strbuf_append_format(json,R"({"asset":{"version":"2.0"},"buffers":[{"byteLength":%u}],
+        "bufferViews":[{"buffer":0,"byteLength":%u,"byteStride":32},
+        {"buffer":0,"byteOffset":%u,"byteLength":12}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":%u,"type":"VEC3"},
+        {"bufferView":0,"byteOffset":12,"componentType":5126,"count":%u,"type":"VEC3"},
+        {"bufferView":0,"byteOffset":24,"componentType":5126,"count":%u,"type":"VEC2"},
+        {"bufferView":1,"componentType":5125,"count":3,"type":"SCALAR"}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3}]}],
+        "nodes":[{"mesh":0}]})",bytes,count*32,bytes-12,count,count,count);
+    StrBuf* glb=glb_test_header(json,bytes);
+    size_t offset=glb->length;
+    strbuf_append_char_n(glb,0,bytes-12);
+    glb_test_word(glb,0);glb_test_word(glb,1);glb_test_word(glb,count-1);
+    auto bin=(uint8_t*)glb->str+offset;
+    write_le32(bin+32,0x3f800000); // x = 1
+    write_le32(bin+(count-1)*32+4,0x3f800000);
+    for(unsigned i:{0u,1u,count-1}) write_le32(bin+i*32+20,0x3f800000);
+    write_le32(bin+(count-1)*32+28,0x3f400000); // v = 0.75
+    Input* input=parse(glb->str,"scene3d-asset","dense.glb",glb->length);
+    ASSERT_NE(input,nullptr);ASSERT_FALSE(input->parse_failed)<<input->parse_error_message;
+    auto geometry=ElementReader(input->root).findChildElement("group").findChildElement("group")
+        .findChildElement("mesh").findChildElement("geometry");
+    EXPECT_EQ(geometry.get_attr("positions").asArray().length(),9);
+    EXPECT_DOUBLE_EQ(geometry.get_attr("positions").asArray().get(7).asFloat(),1);
+    EXPECT_DOUBLE_EQ(geometry.get_attr("normals").asArray().get(8).asFloat(),1);
+    EXPECT_DOUBLE_EQ(geometry.get_attr("uvs").asArray().get(5).asFloat(),0.25);
+    EXPECT_DOUBLE_EQ(geometry.get_attr("indices").asArray().get(2).asFloat(),2);
+    auto reject=[&](const char* url,const char* reason) {
+        Input* bad=parse(glb->str,"scene3d-asset",url,glb->length);
+        ASSERT_NE(bad,nullptr);ASSERT_TRUE(bad->parse_failed);
+        EXPECT_NE(strstr(bad->parse_error_message,reason),nullptr)<<bad->parse_error_message;
+    };
+    reject("https://example.invalid/dense.glb","64 MiB");
+    write_le32(bin+bytes-4,count);
+    reject("bad-index.glb","mesh index out of bounds");
+    write_le32(bin+bytes-4,count-1);
+    write_le32(bin+(count-1)*32+4,0x7fc00000);
+    reject("bad-position.glb","non-finite accessor component");
+    strbuf_free(glb);
 }
 
 TEST_F(ModelInputTest, SceneAssetPartitionsLargeStaticMeshWithoutDroppingTrianglesOrUvs) {

@@ -131,12 +131,13 @@
       "name": "lambda-image-codecs",
       "description": "Explicit image I/O source closure; no upstream build system",
       "target_dir": "build/lib/%{cfg.platform}/%{cfg.buildcfg}",
-      "lang": "c17",
+      "lang": "c++17",
       "pic": true,
       "single_project": true,
       "optimize": "Size",
       "source_files": [
         "build_temp/image-config/aom_build_config.c",
+        "lib/image/basisu/transcoder/basisu_transcoder.cpp",
         "lib/image/giflib/dgif_lib.c",
         "lib/image/giflib/egif_lib.c",
         "lib/image/giflib/gif_hash.c",
@@ -471,9 +472,18 @@
       ],
       "libraries": [
         "zlib",
+        "zstd",
         "pthread"
       ],
       "file_rules": [
+        {
+          "files": [
+            "lib/image/basisu/transcoder/basisu_transcoder.cpp"
+          ],
+          "build_options": [
+            "-fno-strict-aliasing"
+          ]
+        },
         {
           "files": [
             "lib/image/libjpeg-turbo/**.c"
