@@ -85,6 +85,37 @@ struct AssetColumn { const char* name = nullptr; unsigned width = 0; lam::ArrayL
 // writes each named column, optionally gathering only the listed source vertices
 void asset_geometry_columns(SceneAsset& asset, Item geometry, AssetColumn* columns, const lam::ArrayList<unsigned>* vertices = nullptr);
 bool asset_face_normal(const lam::ArrayList<double>& points, unsigned p, unsigned q, unsigned r, double* normal);
+bool asset_emit_chunk(SceneAsset& a,Item parent,Item material,AssetColumn* columns,
+    const lam::ArrayList<double>& indices,const lam::ArrayList<unsigned>* vertices,bool flat);
+// share the native draw limits between decoded arrays and borrowed GLB streams.
+template<class ReadIndex,class Emit>
+bool asset_partition_triangles(SceneAsset& a,size_t vertex_count,size_t count,bool flat,ReadIndex read,Emit emit) {
+    lam::ArrayList<int> remap;
+    if(!remap.reserve(vertex_count)) return a.fail("vertex remap allocation failed");
+    for(size_t i=0;i<vertex_count;i++) remap.append(-1);
+    lam::ArrayList<unsigned> vertices;lam::ArrayList<double> indices;
+    for(size_t i=0;i<count;i+=3) {
+        unsigned triangle[3],needed=0;
+        for(unsigned j=0;j<3;j++) {
+            unsigned v=triangle[j]=read(i+j);
+            if(v>=vertex_count) return a.fail("mesh index out of bounds");
+            if(flat||remap[v]<0) needed++;
+        }
+        if(vertices.size()+needed>262144||indices.size()+3>1572864) {
+            if(!emit(vertices,indices)) return false;
+            for(unsigned v:vertices) remap[v]=-1;
+            vertices.clear();indices.clear();
+        }
+        for(unsigned v:triangle) {
+            if(flat||remap[v]<0) {
+                remap[v]=(int)vertices.size();
+                if(!vertices.append(v)) return a.fail("vertex allocation failed");
+            }
+            if(!indices.append(remap[v])) return a.fail("index allocation failed");
+        }
+    }
+    return indices.empty()||emit(vertices,indices);
+}
 // splits a static triangle list into native-sized meshes under parent; `flat` gives each
 // triangle its own corners and face normal
 void asset_static_chunks(SceneAsset& asset, Item parent, Item material, AssetColumn* columns,

@@ -1,6 +1,8 @@
 #include "input-scene3d.hpp"
 #include "input-parsers.h"
 #include "lib/base64.h"
+#include "lib/endian.h"
+#include "lib/url.h"
 #include "lib/mesh_uv.h"
 #include "lib/scene3d_material.h"
 #include "lib/scene3d_drawable.h"
@@ -50,11 +52,103 @@ struct Gltf {
     Item bone_id(unsigned skin,unsigned n) {
         char id[80];snprintf(id,sizeof(id),"asset-rig-%u-node-%u",skin,n);return a.text(id);
     }
+    bool streaming=false;
+    // a local, self-contained static mesh can borrow the BIN and gather one draw at
+    // a time. No individual view or temporary decode needs a larger allocation.
+    bool can_stream_mesh() {
+        const Url* url=(const Url*)a.ctx.input()->url;
+        if(!url||url->scheme!=URL_SCHEME_FILE||!binary||embedded_length>2*SCENE_ASSET_BUFFER_LIMIT||
+           meshopt||asset_count(field("buffers"))!=1||asset_count(field("nodes"))!=1||
+           asset_count(field("meshes"))!=1||asset_count(field("animations"))||asset_count(field("skins"))||
+           asset_count(field("materials"))>1||!asset_field(object("buffers",0),"uri").isNull()) return false;
+        auto primitives=asset_field(object("meshes",0),"primitives");
+        auto p=asset_at(primitives,0),attrs=asset_field(p,"attributes");
+        if(asset_count(primitives)!=1||integer(object("nodes",0),"mesh")!=0||integer(p,"mode",4)!=4||
+           asset_count(asset_field(p,"targets"))||!asset_field(object("nodes",0),"skin").isNull()||
+           !attrs.isMap()||attrs.asMap().size()!=(asset_field(attrs,"TEXCOORD_0").isNull()?2:3)||
+           asset_field(attrs,"POSITION").isNull()||asset_field(attrs,"NORMAL").isNull()||
+           asset_field(p,"indices").isNull()) return false;
+        size_t image_bytes=0;
+        for(size_t i=0;i<asset_count(field("images"));i++) {
+            auto im=object("images",i);
+            int vi=integer(im,"bufferView");
+            if(vi<0||!asset_field(im,"uri").isNull()) return false;
+            int bytes=integer(object("bufferViews",vi),"byteLength");
+            if(bytes<=0||(size_t)bytes>SCENE_ASSET_BUFFER_LIMIT-image_bytes) return false;
+            image_bytes+=bytes;
+        }
+        return true;
+    }
+    struct Stream {
+        const uint8_t* bytes=nullptr;
+        unsigned stride=0;
+        int count=0;
+    };
+    bool dense_stream(int index,unsigned width,Stream& stream) {
+        if(index<0||(size_t)index>=asset_count(field("accessors"))) return fail("accessor index out of bounds");
+        auto ac=object("accessors",index);
+        int vi=integer(ac,"bufferView"),offset=integer(ac,"byteOffset",0);
+        auto norm=asset_field(ac,"normalized");
+        stream.count=integer(ac,"count");
+        if(vi<0||offset<0||offset%4||stream.count<=0||!asset_field(ac,"sparse").isNull()||
+           (!norm.isNull()&&(!norm.isBool()||norm.asBool()))||integer(ac,"componentType")!=(width==1?5125:5126)||
+           !asset_is(asset_field(ac,"type").cstring(),width==1?"SCALAR":width==2?"VEC2":"VEC3"))
+            return fail("streamed mesh requires dense float attributes and unsigned 32-bit indices");
+        auto v=object("bufferViews",vi);
+        int stride=integer(v,"byteStride",width*4);
+        if(stride<(int)width*4||stride>252||stride%4||integer(v,"byteOffset",0)%4||
+           (size_t)integer(v,"byteLength")>SCENE_ASSET_BUFFER_LIMIT) return fail("invalid streamed bufferView");
+        stream.stride=stride;
+        return view(vi,offset,stream.count,width*4,stride,&stream.bytes);
+    }
+    bool stream_mesh(Item parent,ItemReader primitive,int mi,const char* id) {
+        auto attributes=asset_field(primitive,"attributes");
+        const char* keys[]={"POSITION","NORMAL","TEXCOORD_0"};
+        const char* names[]={"positions","normals","uvs"};
+        unsigned lanes=asset_field(attributes,keys[2]).isNull()?2:3;
+        Stream streams[3],indices;
+        AssetColumn columns[ASSET_COLUMN_COUNT];
+        for(unsigned k=0;k<lanes;k++) {
+            auto& col=columns[k];col.name=names[k];col.width=k==2?2:3;
+            if(!dense_stream(integer(attributes,keys[k]),col.width,streams[k])) return false;
+            if(streams[k].count!=streams[0].count) return fail("vertex attribute size mismatch");
+        }
+        if(!dense_stream(integer(primitive,"indices"),1,indices)) return false;
+        if(indices.count%3) return fail("triangle indices must be a multiple of three");
+        // bound cumulative output as well as scratch, including seams repeated across draws.
+        size_t remaining=4*SCENE_ASSET_BUFFER_LIMIT/sizeof(double);
+        if((size_t)indices.count>remaining) return fail("streamed index budget exceeded");
+        remaining-=indices.count;
+        Item group=a.element("group");a.attr(group,"id",a.text(id));
+        Item material=ElementReader(materials[mi]).get_attr("id").item();
+        auto read=[&](size_t i) {return read_le32(indices.bytes+i*indices.stride);};
+        auto emit=[&](const auto& vertices,const auto& local) {
+            size_t components=vertices.size()*(lanes==3?8:6);
+            if(components>remaining) return fail("streamed mesh output budget exceeded");
+            remaining-=components;
+            for(unsigned k=0;k<lanes;k++) {
+                auto& col=columns[k];col.values.clear();
+                if(!col.values.reserve(vertices.size()*col.width)) return fail("vertex stream allocation failed");
+                for(unsigned vertex:vertices) {
+                    auto p=streams[k].bytes+(size_t)vertex*streams[k].stride;
+                    for(unsigned j=0;j<col.width;j++) {
+                        double value=decode(p+j*4,5126,false);
+                        if(!isfinite(value)) return fail("non-finite accessor component");
+                        col.values.append(k==2&&j==1?1-value:value);
+                    }
+                }
+            }
+            return asset_emit_chunk(a,group,material,columns,local,nullptr,false);
+        };
+        if(!asset_partition_triangles(a,streams[0].count,indices.count,false,read,emit)) return false;
+        a.append(parent,group);return true;
+    }
     bool load_buffers() {
+        streaming=embedded_length>SCENE_ASSET_BUFFER_LIMIT&&can_stream_mesh();
         for(size_t i=0;i<asset_count(field("buffers"));i++) {
             auto buffer=object("buffers",i);int length=integer(buffer,"byteLength");
             const char* uri=asset_field(buffer,"uri").cstring();
-            if(length<0||(size_t)length>SCENE_ASSET_BUFFER_LIMIT) return fail("buffer byteLength must be no greater than 64 MiB");
+            if(length<0||(!streaming&&(size_t)length>SCENE_ASSET_BUFFER_LIMIT)) return fail("buffer byteLength must be no greater than 64 MiB");
             // a meshopt fallback buffer only sizes the uncompressed views; it carries no bytes.
             bool fallback=asset_field(asset_field(asset_field(buffer,"extensions"),"EXT_meshopt_compression"),"fallback").asBool();
             if(meshopt&&(fallback||(!uri&&(i!=0||!binary)))) {buffers.append({nullptr,(size_t)length});continue;}
@@ -555,13 +649,7 @@ struct Gltf {
         bool drawable=topology!=SCENE_TRIANGLES;
         if(!drawable&&mode!=4&&mode!=5&&mode!=6) return fail("unsupported primitive mode (selected modes: 0, 1, 3, 4, 5, 6)");
         auto attributes=asset_field(primitive,"attributes");lam::ArrayList<double> positions;
-        if(!components(attributes,"POSITION",3,positions)||positions.empty()) return fail("invalid mesh positions");
-        size_t vertices=positions.size()/3;Item geometry=a.element("geometry"),out=a.element(scene3d_drawable_tags[topology]);
-        AssetColumn columns[ASSET_COLUMN_COUNT];columns[0].name="positions";columns[0].width=3;
-        columns[0].values=static_cast<lam::ArrayList<double>&&>(positions);
-        a.attr(out,"id",a.id("mesh",a.serial++));a.attr(geometry,"type",a.symbol("buffer"));
-        a.attr(out,"gltf-node",a.ctx.builder.createInt(node_index));
-        a.attr(out,"gltf-primitive",a.ctx.builder.createInt(primitive_index));
+
         const char* keys[]={"NORMAL","TEXCOORD_0","COLOR_0","JOINTS_0","WEIGHTS_0","TANGENT","TEXCOORD_1"};
         const char* attrs[]={"normals","uvs","colors","skin-indices","skin-weights","tangents","uvs1"};
         int si=integer(node,"skin");if(si>=0&&(size_t)si>=skins.size()) return fail("skin index out of bounds");
@@ -573,6 +661,15 @@ struct Gltf {
         bool has_normals=!asset_field(attributes,"NORMAL").isNull();
         for(unsigned set=0;set<2;set++) if(((drawable?base_uv_masks[mi]:uv_masks[mi])&(1u<<set))&&asset_field(attributes,set?"TEXCOORD_1":"TEXCOORD_0").isNull())
             return fail("material requests an absent texture coordinate set");
+        char id[80];snprintf(id,sizeof(id),"asset-node-%u-primitive-%u",node_index,primitive_index);
+        if(streaming) return stream_mesh(parent,primitive,mi,id);
+        if(!components(attributes,"POSITION",3,positions)||positions.empty()) return fail("invalid mesh positions");
+        size_t vertices=positions.size()/3;Item geometry=a.element("geometry"),out=a.element(scene3d_drawable_tags[topology]);
+        AssetColumn columns[ASSET_COLUMN_COUNT];columns[0].name="positions";columns[0].width=3;
+        columns[0].values=static_cast<lam::ArrayList<double>&&>(positions);
+        a.attr(out,"id",a.id("mesh",a.serial++));a.attr(geometry,"type",a.symbol("buffer"));
+        a.attr(out,"gltf-node",a.ctx.builder.createInt(node_index));
+        a.attr(out,"gltf-primitive",a.ctx.builder.createInt(primitive_index));
         for(unsigned k=0;k<7;k++) if(!asset_field(attributes,keys[k]).isNull()&&(k!=5||has_normals)) {
             lam::ArrayList<double> data;unsigned c,ct;if(!accessor(integer(attributes,keys[k]),data,&c,&ct)) return false;
             unsigned expected=k==1||k==6?2:k<3?3:4;
@@ -658,7 +755,6 @@ struct Gltf {
             if(triangles.empty()) return fail("mesh contains no nondegenerate triangles");
         }
         Item material=ElementReader(materials[mi]).get_attr("id").item();
-        char id[80];snprintf(id,sizeof(id),"asset-node-%u-primitive-%u",node_index,primitive_index);
         if(flat||vertices>262144||triangles.size()>1572864) {
             if(si>=0||target_count) return fail("large animated primitives exceed the native deformation budget");
             Item group=a.element("group");a.attr(group,"id",a.text(id));
