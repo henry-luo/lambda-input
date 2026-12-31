@@ -315,7 +315,7 @@ private:
     Type* copy_dom_contract(const Type* source);
     Type* copy_dom_contract_inner(const Type* source);
     TypeParam* copy_dom_parameter(const TypeParam* source);
-    bool copy_dom_field(ShapeEntry* target, const ShapeEntry* source);
+    bool copy_dom_field(ShapeEntry* target, const ShapeEntry* source, TypeAlloc alloc);
 
     struct DeepCopyVisitor {
         MarkBuilder* builder;

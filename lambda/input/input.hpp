@@ -94,13 +94,15 @@ ShapeEntry* alloc_shape_entry_in(TypeAlloc alloc, String* key, TypeId type_id,
 TypeMap* map_clone_typemap_for_mutation(Map* map, Pool* pool, bool force = false);
 TypeElmt* elmt_clone_type_for_mutation(Element* element, Pool* pool, bool force = false,
                                        bool build_field_index = true);
+TypeElmt* elmt_clone_type_for_mutation_in(Element* element, TypeAlloc alloc, bool force,
+                                          bool build_field_index);
 void elmt_put_ns(Element* element, String* key, Target* ns, Item value, Pool* pool);
 ShapeEntry* clone_shape_entries(TypeAlloc alloc, const TypeMap* source,
                                 ShapeEntry** out_last);
 
 // A new entry with `like`'s identity (name, id, key kind, namespace) at a new
-// value type, linked after `prev_entry`; the name is shared, not copied, so
-// both must live in the same Input. Its byte_offset is the caller's to set.
+// value type, linked after `prev_entry`. Each name view borrows the spelling
+// from the same Input. The caller sets byte_offset.
 ShapeEntry* shape_entry_copy_as(TypeAlloc alloc, const ShapeEntry* like, TypeId type_id,
                                 ShapeEntry* prev_entry);
 

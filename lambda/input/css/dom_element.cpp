@@ -2454,6 +2454,7 @@ DomElement* DomElement::create_in(DomElement* element, DomDocument* doc,
         // Rebinding reused storage must also retire a prior synthetic identity.
         if (reinitializing) element->set_synthetic(false);
         if (native_element != &element->elmt) {
+            element->node_flags &= ~DOM_NODE_FLAG_OWNS_MARK_BUFFERS;
             element->elmt = *native_element;  // shallow copy (items[], type, data pointers are shared)
             if (doc->input && doc->input->ui_mode) {
                 // S12.1.3/D5.5.1: DOM writes and retirement cannot consume a retained pure value.
@@ -2978,29 +2979,29 @@ void DomElement::set_pseudo_style(PseudoStyleKind kind, StyleTree* style) {
     set_shared_pseudo_reset_slot(kind, 0);
 }
 
-static void dom_numeric_attribute_arena_destroy(DomDocumentResourceData* resource) {
+static void dom_attribute_arena_destroy(DomDocumentResourceData* resource) {
     arena_destroy(reinterpret_cast<Arena*>(resource));
 }
 
-Arena* dom_element_numeric_attribute_arena(DomDocument* document, DomElement* occurrence) {
+Arena* dom_element_attribute_arena(DomDocument* document, DomElement* occurrence) {
     if (!occurrence->occurrence_source) {
         occurrence->occurrence_source = lam::own((DomOccurrenceSource*)pool_calloc(
             document->document_pool, sizeof(DomOccurrenceSource)));
         if (!occurrence->occurrence_source) return nullptr;
     }
     auto* storage = occurrence->occurrence_source.get();
-    if (storage->numeric_attributes) return storage->numeric_attributes;
+    if (storage->attribute_storage) return storage->attribute_storage;
 
-    // Numeric buffers can dwarf the node itself. Release their entire region
-    // with this occurrence, with document teardown as the fallback (D5.5.1).
-    Arena* arena = arena_create_default();
+    // start small for a private field chain. Large numeric buffers grow this
+    // region on demand. Both retire with the occurrence (D5.5.1).
+    Arena* arena = arena_create(1024, ARENA_MAX_CHUNK_SIZE);
     if (!arena) return nullptr;
     if (!dom_document_add_resource(document, reinterpret_cast<DomDocumentResourceData*>(arena),
-            dom_numeric_attribute_arena_destroy)) {
+            dom_attribute_arena_destroy)) {
         arena_destroy(arena);
         return nullptr;
     }
-    storage->numeric_attributes = arena;
+    storage->attribute_storage = arena;
     return arena;
 }
 
@@ -3038,9 +3039,18 @@ void dom_element_release_retired_storage(DomElement* element) {
     // retirement releases both the authored pool and its document resource registration (D5.5.1).
     if (element->rare_ext && element->rare_ext->inline_declarations)
         dom_document_release_resource(element->storage_owner(), element->rare_ext->inline_declarations);
-    if (element->occurrence_source && element->occurrence_source->numeric_attributes)
+    if (element->occurrence_source && element->occurrence_source->attribute_storage)
         dom_document_release_resource(element->storage_owner(),
-            reinterpret_cast<DomDocumentResourceData*>(element->occurrence_source->numeric_attributes));
+            reinterpret_cast<DomDocumentResourceData*>(element->occurrence_source->attribute_storage));
+    if (element->node_flags & DOM_NODE_FLAG_OWNS_MARK_BUFFERS) {
+        // only a deep-copied occurrence owns these slots. Parser wrappers can
+        // borrow both buffers, and an adopted node keeps its physical Input.
+        Input* owner = element->storage_owner()->input;
+        Element& copy = element->elmt;
+        if (owner && pool_owns(owner->pool, copy.data)) pool_free(owner->pool, copy.data);
+        if (owner && copy.items && arena_owns(owner->arena, copy.items))
+            arena_retire(owner->arena, copy.items, (size_t)copy.capacity * sizeof(Item));
+    }
     lam::free_owned(element->storage_pool(), element->occurrence_source);
     // pre-layout image loads can allocate a style before the view teardown can see it
     lam::free_owned(element->storage_pool(), element->embed);
@@ -3237,7 +3247,6 @@ static void dom_element_attribute_did_remove(DomElement* element,
 // SVG and other foreign content keep their case (`viewBox`, `gradientUnits`,
 // as the parser and Lambda templates spell them), and DOM §4.9 lowercases a
 // queried name only for HTML elements, so a name stored exactly as asked wins.
-static String* dom_attribute_value(DomDocument* doc, MarkBuilder* builder, StrView value);
 
 static const char* dom_cstr_attribute(const char* value, size_t* length) {
     if (length) *length = value ? strlen(value) : 0;
@@ -3565,8 +3574,7 @@ static void dom_attribute_values_destroy(DomDocumentResourceData* resource) {
     mem_free(cache);
 }
 
-static String* dom_attribute_value(DomDocument* doc, MarkBuilder* builder,
-                                   StrView value) {
+String* dom_attribute_value(DomDocument* doc, MarkBuilder* builder, StrView value) {
     Input* input = builder ? doc->input : nullptr;
     DomAttributeValueCache* cache = nullptr;
     for (DomDocumentResource* resource = doc->resources; resource; resource = resource->next) {
@@ -6352,8 +6360,10 @@ static bool dom_build_content_occurrence(Item* slot, Item source, DomDocument* d
     if (type == LMD_TYPE_STRING) {
         String* text = child.get_string();
         if (!text || !text->len) return true;
-        // Parsed HTML owns its fat values as DOM storage; pure Lambda values do not.
-        DomText* occurrence = doc->page_kind == DOM_PAGE_KIND_HTML
+        // UI list insertion has already copied the text into its own occurrence.
+        // Register that allocation so retirement can recycle the inline string.
+        DomText* occurrence = (doc->page_kind == DOM_PAGE_KIND_HTML ||
+                (copied_for_view && doc->input && doc->input->ui_mode))
             ? dom_text_from_fat_string(doc, text) : nullptr;
         if (occurrence) dom_move_source_occurrence(occurrence, parent);
         else occurrence = DomText::create(text, parent);
@@ -6421,7 +6431,11 @@ static DomElement* build_dom_tree_with_parent(Element* elem, DomDocument* doc,
     if (!elem || !doc) return nullptr;
     Element* source = elem;
     bool copied_for_view = false;
-    if (doc->input && (!retain_source ||
+    // a native-only document has node storage but no Mark allocation owner.
+    // It can wrap caller-retained markup, never a temporary fragment or UI copy.
+    bool has_owner = doc->input && doc->input->pool && doc->input->arena;
+    if (!has_owner && (!retain_source || (doc->input && doc->input->ui_mode))) return nullptr;
+    if (has_owner && (!retain_source ||
             !(doc->page_kind == DOM_PAGE_KIND_HTML && dom_element_has_embedded_storage(doc, elem)))) {
         // copy each occurrence's content while retaining its source mapping (D5.5.2/D5.5.3).
         MarkBuilder builder(doc->input);
@@ -6490,6 +6504,7 @@ static DomElement* build_dom_tree_from_element_impl(Element* elem, Element* sour
         dom_elem = DomElement::create(doc, tag_name, elem);
     }
     if (!dom_elem) return nullptr;
+    if (copied_for_view) dom_elem->node_flags |= DOM_NODE_FLAG_OWNS_MARK_BUFFERS;
     // event dispatch and incremental rebuilds still address the evaluator's result.
     if (source != elem) dom_node_set_backing_source(doc, dom_elem, source);
 

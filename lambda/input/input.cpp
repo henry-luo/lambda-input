@@ -443,12 +443,17 @@ TypeMap* map_clone_typemap_for_mutation(Map* mp, Pool* pool, bool force) {
 
 TypeElmt* elmt_clone_type_for_mutation(Element* elmt, Pool* pool, bool force,
                                      bool build_field_index) {
-    if (!elmt || !pool) return NULL;
+    return elmt_clone_type_for_mutation_in(elmt, type_alloc_of_pool(pool), force, build_field_index);
+}
+
+TypeElmt* elmt_clone_type_for_mutation_in(Element* elmt, TypeAlloc alloc, bool force,
+                                          bool build_field_index) {
+    if (!elmt || (!alloc.pool && !alloc.arena)) return NULL;
     TypeElmt* tm = (TypeElmt*)elmt->type;
     if (!tm) return NULL;
     if (tm->is_private_clone && !force && !typemap_verified_contract(tm)) return tm;
 
-    TypeElmt* clone = (TypeElmt*)alloc_type(pool, LMD_TYPE_ELEMENT, sizeof(TypeElmt));
+    TypeElmt* clone = (TypeElmt*)alloc_type_in(alloc, LMD_TYPE_ELEMENT, sizeof(TypeElmt));
     if (!clone) return NULL;
     clone->length = tm->length;
     clone->byte_size = tm->byte_size;
@@ -472,11 +477,11 @@ TypeElmt* elmt_clone_type_for_mutation(Element* elmt, Pool* pool, bool force,
     clone->ns = tm->ns;
 
     ShapeEntry* last_clone = NULL;
-    clone->shape = clone_shape_chain_for_transition(type_alloc_of_pool(pool), (TypeMap*)tm,
+    clone->shape = clone_shape_chain_for_transition(alloc, (TypeMap*)tm,
         &last_clone);
     if (tm->shape && !clone->shape) return NULL;
     clone->last = last_clone;
-    if (build_field_index) typemap_hash_build((TypeMap*)clone, pool);
+    if (build_field_index) typemap_hash_build_in((TypeMap*)clone, alloc);
 
     elmt->type = clone;
     log_debug("elmt_clone_type_for_mutation: cloned TypeElmt %p -> %p for Element %p",
@@ -708,13 +713,18 @@ static TransitionKey transition_key_of_entry(const ShapeEntry* like) {
     return k;
 }
 
-// The entry a replayed field adds: `like`'s identity at a new type. The name
-// is shared, as clone_shape_entries shares it, since both live in the Input.
+// A replayed field can come from a private presentation arena. Its StrView
+// must not escape into a longer-lived transition or editor result (D3.4.3).
 ShapeEntry* shape_entry_copy_as(TypeAlloc alloc, const ShapeEntry* like,
         TypeId type_id, ShapeEntry* prev_entry) {
-    ShapeEntry* entry = (ShapeEntry*)type_alloc_zeroed(alloc, sizeof(ShapeEntry));
+    size_t bytes = sizeof(ShapeEntry) + (like->name ? sizeof(StrView) : 0);
+    ShapeEntry* entry = (ShapeEntry*)type_alloc_zeroed(alloc, bytes);
     if (!entry) return NULL;
-    entry->name = like->name;
+    if (like->name) {
+        // the spelling is already interned in the destination Input.
+        entry->name = (StrView*)(entry + 1);
+        *entry->name = *like->name;
+    }
     entry->name_hash = like->name_hash;
     entry->name_id = like->name_id;
     entry->key_kind = like->key_kind;
