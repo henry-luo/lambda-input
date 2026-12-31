@@ -104,8 +104,8 @@ static Item fs_parse_uncached(FsNode* node, String* type, String* flavor,
     bool automatic = !type || strcmp(type->chars, "auto") == 0;
     ArchiveFormat nested_format = archive_format_parse(type ? type->chars : nullptr);
     if (nested_format != ARCHIVE_UNKNOWN) {
-        Url* source_url = (Url*)tree->input->url;
-        Input* nested = InputManager::create_input(source_url && source_url->href ? url_parse(source_url->href->chars) : nullptr);
+        // a captured child belongs to the archive owner, including nested archives.
+        Input* nested = Input::create(tree->input->pool, (Url*)tree->input->url, tree->input);
         if (!nested) return ItemError;
         // Nested archives share the parent's expansion ledger and nesting depth.
         input_archive(nested, data, size, nested_format, tree->archive->budget, tree->archive->depth + 1);
@@ -123,7 +123,6 @@ static Item fs_parse_uncached(FsNode* node, String* type, String* flavor,
         return {.item = s2it(builder.createString(data, size))};
     }
     // Give MIME detection the archive-local name, while retaining the outer Path.
-    Url* member_url = url_parse(entry->path);
     // A captured member's parser/cache owns bytes, not the caller's live file
     // grants. Never let lazy member parsing acquire ambient external resources.
     static const SecurityIOClient captured_resources = {1};
@@ -132,9 +131,9 @@ static Item fs_parse_uncached(FsNode* node, String* type, String* flavor,
     options.script_parser = script_parser;
     options.source_name = entry->path;
     const char* detected_tex = nullptr;
-    Input* parsed = input_from_source_n_with_deferred_tex(data, size, member_url,
-        type, flavor, nullptr, &options, &detected_tex);
-    if (!parsed) { if (member_url) url_destroy(member_url); return ItemError; }
+    Input* parsed = Input::create(tree->input->pool, nullptr, tree->input);
+    if (!parsed || !input_parse_source_n(parsed, data, size, type, flavor, &options, &detected_tex))
+        return ItemError;
     if (parsed->parse_failed) return fs_error(tree->input, entry->path,
         parsed->parse_error_message ? parsed->parse_error_message : "member parsing failed");
     if (detected_tex) *deferred_tex_type = detected_tex;
@@ -367,8 +366,8 @@ void input_archive(Input* input, const void* bytes, size_t length, ArchiveFormat
         return;
     }
     archive->index_bytes += metadata_bytes;
-    // D5.1.3: the Input manager owns every node and cached parse until teardown.
-    // No cached Item points into a runtime heap; dropping the root cannot free members.
+    // the Input pool owns all nodes and cached parses; hosts choose that pool's lifetime.
+    // no cached Item points into a runtime heap.
     pool_add_cleanup(input->pool, fs_tree_release, archive);
     FsTree* tree = (FsTree*)arena_calloc(input->arena, sizeof(FsTree));
     if (!tree) { fs_input_failure(input, "Archive filesystem allocation failed"); return; }

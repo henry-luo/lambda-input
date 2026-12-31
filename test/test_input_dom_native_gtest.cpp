@@ -1147,3 +1147,36 @@ TEST(InputDomNativeTest, ScopedValueParserUsesExplicitLengthAndRestoresItsOwner)
     EXPECT_EQ(input_allocation_context, previous);
     pool_destroy(pool);
 }
+
+TEST(InputDomNativeTest, GeneralScopedDispatchPreservesLengthFlavorAndAllocationOwner) {
+    struct Case { const char* type; const char* flavor; const char* source; size_t length; bool failed; };
+    const Case cases[] = {
+        {nullptr, nullptr, "{\"key\":1}ignored", 9, false},
+        {"xml", "strict", "<p:root/>ignored", 9, true},
+        {"csv", "strict", "key\nvalue\nignored", 10, false},
+        {"binary", nullptr, "a\0bignored", 3, false},
+        {"not-a-format", nullptr, "value", 5, true},
+    };
+    InputAllocationContext* previous = input_allocation_context;
+    for (const Case& sample : cases) {
+        SCOPED_TRACE(sample.type ? sample.type : "auto");
+        Pool* pool = pool_create();
+        ASSERT_NE(pool, nullptr);
+        Input* input = Input::create(pool);
+        ASSERT_NE(input, nullptr);
+        MarkBuilder builder(input);
+        String* type = sample.type ? builder.createString(sample.type) : nullptr;
+        String* flavor = sample.flavor ? builder.createString(sample.flavor) : nullptr;
+        ASSERT_TRUE(input_parse_source_n(input, sample.source, sample.length, type, flavor));
+        EXPECT_EQ(input->parse_failed, sample.failed);
+        EXPECT_EQ(input_allocation_context, previous);
+        EXPECT_EQ(input->parse_options, nullptr);
+        if (sample.type && !strcmp(sample.type, "binary")) {
+            ASSERT_EQ(get_type_id(input->root), LMD_TYPE_BINARY);
+            Binary* binary = input->root.get_safe_binary();
+            EXPECT_EQ(binary_length(binary), 3u);
+            EXPECT_EQ(memcmp(binary_data(binary), "a\0b", 3), 0);
+        }
+        pool_destroy(pool);
+    }
+}

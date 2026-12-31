@@ -2034,21 +2034,20 @@ struct InputParserMapping {
 #ifdef LAMBDA_IME_RESOURCE_IO
 // The input source accepts only the resource formats used by its signed pack
 // and user overlay. Keep this dispatch separate so unused parsers never link.
-extern "C" Input* input_from_source_n_with_name_parent(const char* source,
-        size_t source_len, Url* abs_url, String* type, String* flavor,
-        NamePool* name_parent, const InputParseOptions* options) {
+extern "C" bool input_parse_source_n(Input* input, const char* source,
+        size_t source_len, String* type, String* flavor,
+        const InputParseOptions* options, const char** deferred_tex_type) {
+    if (deferred_tex_type) *deferred_tex_type = nullptr;
     (void)flavor;
     (void)options;
-    if (!source && source_len) return nullptr;
+    if (!input || source_len == SIZE_MAX || (!source && source_len)) return false;
     if (!source) source = "";
     const char* kind = type ? type->chars : "text";
     if (!strcmp(kind, "auto")) kind = "text";
     if (strcmp(kind, "json") && strcmp(kind, "text") && strcmp(kind, "binary")) {
         log_error("macos-ime-input: unsupported resource type '%s'", kind);
-        return nullptr;
+        return false;
     }
-    Input* input = InputManager::create_input_with_name_parent(abs_url, name_parent);
-    if (!input) return nullptr;
     MarkBuilder builder(input);
     if (!strcmp(kind, "binary")) {
         Binary* bytes = source_len ? builder.createBinary(source, source_len) : nullptr;
@@ -2060,7 +2059,15 @@ extern "C" Input* input_from_source_n_with_name_parent(const char* source,
         parse_json_n(input, source, source_len);
     }
     input->parse_failed |= get_type_id(input->root) == LMD_TYPE_ERROR;
-    return input;
+    return true;
+}
+
+extern "C" Input* input_from_source_n_with_name_parent(const char* source,
+        size_t source_len, Url* abs_url, String* type, String* flavor,
+        NamePool* name_parent, const InputParseOptions* options) {
+    Input* input = InputManager::create_input_with_name_parent(abs_url, name_parent);
+    return input && input_parse_source_n(input, source, source_len, type, flavor, options)
+        ? input : nullptr;
 }
 
 extern "C" Input* input_from_source_n_with_deferred_tex(const char* source,
@@ -2458,9 +2465,10 @@ bool input_path_is_ebook(const char* path) {
     return file_path_has_ext_ci(path, "epub");
 }
 
-extern "C" Input* input_from_source_n_with_deferred_tex(const char* source,
-        size_t source_len, Url* abs_url, String* type, String* flavor,
-        NamePool* name_parent, const InputParseOptions* options, const char** deferred_tex_type) {
+static void input_parse_source_impl(Input* input, const char* source,
+        size_t source_len, String* type, String* flavor,
+        const InputParseOptions* options, const char** deferred_tex_type) {
+    Url* abs_url = (Url*)input->url;
     if (deferred_tex_type) *deferred_tex_type = nullptr;
     log_debug("input_from_source_n: ENTRY type='%s', flavor='%s', len=%zu",
               type ? type->chars : "null",
@@ -2506,7 +2514,6 @@ extern "C" Input* input_from_source_n_with_deferred_tex(const char* source,
 
     log_debug("input_from_source: effective_type='%s'", effective_type ? effective_type : "null");
 
-    Input* input = NULL;
     const char* script_math = input_math_script_format(effective_type, flavor ? flavor->chars : nullptr);
     bool defer_math = deferred_tex_type && script_math;
     bool defer_tex = deferred_tex_type && effective_type &&
@@ -2514,8 +2521,6 @@ extern "C" Input* input_from_source_n_with_deferred_tex(const char* source,
          !strcmp(effective_type, "latex-ts"));
     ArchiveFormat archive_format = archive_format_parse(effective_type);
     if (effective_type && (archive_format != ARCHIVE_UNKNOWN || !strcmp(effective_type, "binary"))) {
-        input = InputManager::create_input_with_name_parent(abs_url, name_parent);
-        if (!input) return nullptr;
         if (archive_format != ARCHIVE_UNKNOWN) input_archive(input, source, source_len, archive_format);
         else {
             MarkBuilder builder(input);
@@ -2525,12 +2530,6 @@ extern "C" Input* input_from_source_n_with_deferred_tex(const char* source,
         }
     }
     else if (!effective_type || strcmp(effective_type, "text") == 0 || defer_tex || defer_math) {
-        // Use InputManager to properly set up the Input with a pool
-        input = InputManager::create_input_with_name_parent(abs_url, name_parent);
-        if (!input) {
-            log_error("input_from_source: Failed to create input for plain text");
-            return NULL;
-        }
         // Allocate string from the pool instead of malloc
         MarkBuilder builder(input);
         String *str = builder.createString(source, source_len);
@@ -2544,11 +2543,6 @@ extern "C" Input* input_from_source_n_with_deferred_tex(const char* source,
     else {
         InputAllocationContext allocation_context = {};
         InputAllocationContext* saved_allocation_context = input_allocation_context;
-        input = InputManager::create_input_with_name_parent(abs_url, name_parent);
-        if (!input) {
-            log_error("input_from_source: Failed to create input for type '%s'", effective_type);
-            return NULL;
-        }
         input->source_positions = options && options->source_positions;
         input->parse_embedded_math = options && options->embedded_math;
         input->parse_options = options;
@@ -2690,7 +2684,28 @@ extern "C" Input* input_from_source_n_with_deferred_tex(const char* source,
         input_allocation_context = saved_allocation_context;
     }
     // Note: don't mem_free(source) here - it's the caller's responsibility
-    return input;
+}
+
+// both acquired documents and scoped values use the same format/flavor dispatch.
+extern "C" bool input_parse_source_n(Input* input, const char* source,
+        size_t length, String* type, String* flavor,
+        const InputParseOptions* options, const char** deferred_tex_type) {
+    if (deferred_tex_type) *deferred_tex_type = nullptr;
+    if (!input || length == SIZE_MAX || (!source && length)) return false;
+    char* bounded = (char*)pool_alloc(input->pool, length + 1);
+    if (!bounded) return false;
+    if (length) memcpy(bounded, source, length);
+    bounded[length] = 0;
+    input_parse_source_impl(input, bounded, length, type, flavor, options, deferred_tex_type);
+    return true;
+}
+
+extern "C" Input* input_from_source_n_with_deferred_tex(const char* source,
+        size_t source_len, Url* abs_url, String* type, String* flavor,
+        NamePool* name_parent, const InputParseOptions* options, const char** deferred_tex_type) {
+    Input* input = InputManager::create_input_with_name_parent(abs_url, name_parent);
+    return input && input_parse_source_n(input, source, source_len, type, flavor, options, deferred_tex_type)
+        ? input : nullptr;
 }
 
 extern "C" Input* input_from_source_n_with_name_parent(const char* source,
