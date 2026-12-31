@@ -2007,6 +2007,17 @@ TEST_F(ModelInputTest, GltfExportInfersBindFromMeshAndBoneWorldTransforms) {
     const float first_bind[]={1,0,0,0, 0,1,0,0, 0,0,1,0, 1,-2,0,1};
     const float second_bind[]={1,0,0,0, 0,1,0,0, 0,0,1,0, 2,-2,0,1};
     check(shared,0,first_bind);check(shared,1,second_bind);
+    // equal binds on one skeleton share a skin, which keeps many-mesh figures inside the loader's skin quota.
+    auto crowd=b.element("scene");crowd.child(rig).child(other);
+    for(unsigned i=0;i<17;i++) crowd.child(mesh);
+    StrBuf* bytes=strbuf_new();const char* reason=nullptr;
+    ASSERT_TRUE(format_gltf_bytes(crowd.final(),true,bytes,&reason))<<(reason?reason:"");
+    Input* parsed=parse(bytes->str,"scene3d-asset","crowd.glb",bytes->length);strbuf_free(bytes);
+    ASSERT_NE(parsed,nullptr);ASSERT_FALSE(parsed->parse_failed)<<parsed->parse_error_message;
+    lam::ArrayList<ElementReader> meshes,skeletons;
+    model_elements(ElementReader(parsed->root),"mesh",&meshes);
+    model_elements(ElementReader(parsed->root),"skeleton",&skeletons);
+    EXPECT_EQ(meshes.size(),18u);EXPECT_EQ(skeletons.size(),2u);
 }
 
 TEST_F(ModelInputTest, GltfExportRoundTripsSkinAtBoneLimit) {
