@@ -130,6 +130,7 @@ struct GltfNodeId { const char* id; int index; bool matrix; unsigned morph_count
 struct GltfAnimationTarget { int node; const char* property; };
 struct GltfNodeRef { const void* element; int index; Scene3dMatrix world; };
 struct GltfPendingSkin { int node; const char* id; GltfGeometry geometry; int skin; Scene3dMatrix world; };
+struct GltfWrittenSkin { const void* skeleton; int index; size_t bind_offset; };
 
 struct GltfExport {
     StrBuf* bin = strbuf_new();
@@ -145,6 +146,7 @@ struct GltfExport {
     lam::ArrayList<GltfNodeId> node_ids;
     lam::ArrayList<GltfNodeRef> node_refs;
     lam::ArrayList<GltfPendingSkin> pending_skins;
+    lam::ArrayList<GltfWrittenSkin> written_skins;
     lam::ArrayList<const void*> animation_clips;
     bool binary_output = false;
     bool unlit = false, emissive_strength = false, lights_used = false, texture_transform = false;
@@ -915,7 +917,14 @@ struct GltfExport {
             lam::ArrayList<int> joints;lam::ArrayList<float> binds;
             if(!skin_bones(ElementReader((const Element*)skeleton),pending.world,joints,binds)) return false;
             if(joints.empty() || pending.geometry.max_joint>=joints.size()) return fail("skin joint index exceeds skeleton");
+            // a skeleton element fixes its joint list, so equal stored binds make the whole skin equal;
+            // one skin per mesh would exceed readers' skin quotas on figures built from many meshes.
+            size_t bind_bytes=binds.size()*sizeof(float);
+            for(auto& written:written_skins) if(written.skeleton==skeleton &&
+                !memcmp(bin->str+written.bind_offset,binds.data(),bind_bytes)) {pending.skin=written.index;break;}
+            if(pending.skin>=0) continue;
             int inverse=floats(binds,16,"MAT4",false,0),index;StrBuf* out=begin(SKINS,&index);
+            written_skins.append({skeleton,index,bin->length-bind_bytes});
             strbuf_append_format(out,"{\"inverseBindMatrices\":%d,\"skeleton\":%d,\"joints\":[",inverse,root->index);
             for(size_t i=0;i<joints.size();i++) strbuf_append_format(out,"%s%d",i?",":"",joints[i]);
             strbuf_append_str(out,"]}");pending.skin=index;
