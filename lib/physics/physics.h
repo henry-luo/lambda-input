@@ -51,9 +51,14 @@ typedef struct PhysicsColliderDesc {
 } PhysicsColliderDesc;
 typedef enum PhysicsJointKind {
     PHYSICS_JOINT_DISTANCE, PHYSICS_JOINT_SPHERICAL, PHYSICS_JOINT_FIXED,
-    PHYSICS_JOINT_HINGE, PHYSICS_JOINT_PRISMATIC, PHYSICS_JOINT_CONE_TWIST
+    PHYSICS_JOINT_HINGE, PHYSICS_JOINT_PRISMATIC, PHYSICS_JOINT_CONE_TWIST, PHYSICS_JOINT_SIX_DOF
 } PhysicsJointKind;
 #define PHYSICS_WORLD_MAX_JOINTS 16384
+// absent bounds leave that side free. Equal bounds lock the coordinate.
+typedef struct PhysicsJointAxis {
+    double lower,upper,target,speed,stiffness,damping,max_force;
+    bool has_lower,has_upper,drive,acceleration;
+} PhysicsJointAxis;
 typedef struct PhysicsJointDesc {
     uint64_t id, body_a, body_b;
     PhysicsJointKind kind;
@@ -63,6 +68,11 @@ typedef struct PhysicsJointDesc {
     double lower_limit, upper_limit, cone_angle;
     double motor_speed, motor_max_force, break_force, break_torque;
     bool disabled, collide_connected, spring, limit_enabled, motor_enabled;
+    // optional implicit position and velocity drive on the free joint coordinate
+    bool servo, acceleration_drive;
+    double motor_target;
+    bool articulated;
+    PhysicsJointAxis axes[6]; // local translation then rotation vector, XYZ
 } PhysicsJointDesc;
 typedef struct PhysicsDesc {
     PhysicsVec gravity;
@@ -75,8 +85,22 @@ typedef struct PhysicsDesc {
     size_t collider_count;
     const PhysicsJointDesc* joints;
     size_t joint_count;
+    bool reduced;
 } PhysicsDesc;
+
 typedef struct PhysicsError { const char* message; uint64_t id, tick; } PhysicsError;
+// caller-owned buffers, each vector has count entries. Matrix is row-major.
+// axes 0..2 translate, 3..5 rotate. A zero joint ID denotes a floating root.
+typedef struct PhysicsCoordinate {
+    uint64_t body,joint;
+    unsigned axis;
+    double position,velocity,acceleration,bias,inverse;
+} PhysicsCoordinate;
+size_t physics_dofs(const PhysicsWorld* world);
+bool physics_dynamics(PhysicsWorld* world,size_t count,const double* effort,const double* desired,
+    PhysicsCoordinate* coordinates,double* matrix,PhysicsError* error);
+bool physics_efforts(PhysicsWorld* world,size_t count,const double* effort,PhysicsError* error);
+
 typedef struct PhysicsBodyState {
     uint64_t id;
     PhysicsPose pose;
@@ -99,7 +123,8 @@ typedef struct PhysicsJointState {
     uint64_t id, body_a, body_b;
     PhysicsVec anchor_a, anchor_b, force, torque;
     double coordinate, linear_error, angular_error;
-    bool enabled, broken, coordinate_valid;
+    bool enabled, broken, coordinate_valid, six_dof;
+    PhysicsVec translation,rotation_vector;
 } PhysicsJointState;
 typedef struct PhysicsState {
     uint64_t tick;

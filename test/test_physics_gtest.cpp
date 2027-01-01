@@ -11,7 +11,7 @@ struct PhysicsSceneFixtureNode {
     const char *tag, *id, *type, *body_a, *body_b;
     PhysicsSceneFixtureNode* children;
     size_t count;
-    const char *shape, *groups, *physics;
+    const char *shape, *groups, *physics, *articulation, *exclude, *axes;
 };
 static const char* physics_fixture_tag(void* node) { return ((PhysicsSceneFixtureNode*)node)->tag; }
 static ItemReader physics_fixture_field(void*, const char*) { return ItemReader(); }
@@ -26,6 +26,9 @@ static const char* physics_fixture_text(void* node, const char* key) {
     if (!strcmp(key, "shape")) return value->shape;
     if (!strcmp(key, "groups")) return value->groups;
     if (!strcmp(key, "physics")) return value->physics;
+    if (!strcmp(key, "articulation")) return value->articulation;
+    if (!strcmp(key, "exclude-from-articulation")) return value->exclude;
+    if (!strcmp(key, "axes")) return value->axes;
     return nullptr;
 }
 static PhysicsSceneSource physics_fixture_source() {
@@ -48,6 +51,22 @@ TEST(PhysicsSceneCompile, IndexesLargeScenesAndRejectsDuplicateIds) {
     nodes[count - 1].id = names[0];
     EXPECT_FALSE(physics_scene_compile(&scene, physics_fixture_source(), &root));
     EXPECT_STREQ(scene.diagnostic, "physics: duplicate scene ID");
+}
+
+TEST(PhysicsSceneCompile, ArticulationRootAndStructuredSixAxisAttributes) {
+    PhysicsSceneFixtureNode nodes[] = {
+        {"physics"}, {"rigid-body","link","dynamic"}, {"rigid-body","base","fixed"},
+        {"joint","arm","six-dof","base","link"}, {"joint","brace","fixed","base","link"}
+    };
+    PhysicsSceneFixtureNode root = {"scene",nullptr,nullptr,nullptr,nullptr,nodes,5};
+    root.articulation="true";nodes[4].exclude="true";
+    nodes[3].axes=R"({"rz":{"lower-limit":-0.25,"upper-limit":0.5}})";
+    PhysicsScene scene;
+    ASSERT_TRUE(physics_scene_compile(&scene,physics_fixture_source(),&root))<<scene.diagnostic;
+    ASSERT_EQ(scene.joints.size(),2u);
+    EXPECT_TRUE(scene.joints[0].articulated);EXPECT_FALSE(scene.joints[1].articulated);
+    EXPECT_DOUBLE_EQ(scene.joints[0].axes[5].lower,-.25);
+    EXPECT_DOUBLE_EQ(scene.joints[0].axes[5].upper,.5);
 }
 
 TEST(PhysicsSceneCompile, ResolvesForwardReferencesAndRejectsUnknownBodies) {
@@ -1036,6 +1055,61 @@ TEST_F(PhysicsJointTest, FixedFramesBlockRelativeLinearAndAngularMotion) {
     EXPECT_LT(state.joints[0].linear_error,1e-7);EXPECT_LT(state.joints[0].angular_error,1e-7);
     EXPECT_NEAR(state.bodies[1].pose.position.y,-2,1e-7);EXPECT_NEAR(state.bodies[1].pose.rotation.w,1,1e-7);
 }
+TEST_F(PhysicsJointTest, SixAxisSimultaneousBoundsDrivesAndOffCentreFrames) {
+    pin(PHYSICS_JOINT_SIX_DOF);desc.gravity={};joint.articulated=true;
+    for(unsigned i=0;i<6;i++) {
+        PhysicsJointAxis& axis=joint.axes[i];
+        axis.has_lower=axis.has_upper=true;axis.lower=-.3;axis.upper=.3;
+        axis.drive=true;axis.target=i==0?.6:(i%2?-.12:.08);
+        axis.stiffness=50;axis.damping=9;axis.max_force=20;
+    }
+    create();step(960);const auto& j=state.joints[0];
+    EXPECT_TRUE(j.six_dof);
+    for(unsigned i=0;i<6;i++)EXPECT_NEAR(paxis(i<3?j.translation:j.rotation_vector,i%3),i==0?.3:joint.axes[i].target,2e-3)<<i;
+    EXPECT_LT(j.linear_error,1e-5);EXPECT_LT(j.angular_error,1e-5);
+    joint.axes[0].lower=1;EXPECT_FALSE(physics_reconfigure(world,&desc,&error));
+}
+TEST_F(PhysicsJointTest, ArticulatedBranchTransmitsBothChildLoadsInOneSweep) {
+    desc.body_count=desc.collider_count=4;desc.iterations=1;
+    pin(PHYSICS_JOINT_FIXED);joint.articulated=true;
+    PhysicsJointDesc links[]={joint,joint,joint};desc.joints=links;desc.joint_count=3;
+    for(unsigned k=1;k<3;k++) {
+        double x=k==1?-1:1;
+        bodies[k+1].pose.position={x,-3,0};
+        links[k].id+=k;links[k].body_a=2;links[k].body_b=k+2;
+        links[k].frame_a.position={x,-1,0};links[k].frame_b.position={};
+    }
+    create();step(1);
+    EXPECT_NEAR(state.joints[0].force.y,9.81*(state.bodies[1].mass+2),1e-8);
+    for(unsigned i=1;i<4;i++)EXPECT_LT(plen(state.bodies[i].velocity),1e-10);
+}
+TEST_F(PhysicsJointTest, SliderDriveMatchesLimitedImplicitSpringAndDamper) {
+    desc.gravity={};bodies[1].pose.position={2,0,0};joint.kind=PHYSICS_JOINT_PRISMATIC;
+    joint.motor_enabled=joint.servo=true;joint.motor_target=1;joint.motor_speed=.5;
+    joint.motor_max_force=5;joint.stiffness=20;joint.damping=3;
+    create();physics_read(world,&state,&error);
+    double mass=state.bodies[1].mass,x=2,v=0,dt=desc.timestep;
+    for(unsigned i=0;i<120;i++) {
+        double f=(20*(1-x-dt*v)+3*(.5-v))/(1+dt*(3+20*dt)/mass);
+        v+=dt*fmin(5,fmax(-5,f))/mass;x+=dt*v;
+        step(1);EXPECT_NEAR(state.joints[0].coordinate,x,1e-9)<<i;
+    }
+}
+TEST_F(PhysicsJointTest, SliderAccelerationDriveCancelsEffectiveMass) {
+    desc.gravity={};bodies[1].pose.position={2,0,0};joint.kind=PHYSICS_JOINT_PRISMATIC;
+    joint.motor_enabled=joint.servo=joint.acceleration_drive=true;joint.motor_target=1;
+    joint.motor_max_force=1000;joint.stiffness=20;joint.damping=3;
+    create();step(1);double dt=desc.timestep;
+    EXPECT_NEAR(state.bodies[1].velocity.x,-20*dt/(1+dt*(3+20*dt)),1e-10);
+}
+TEST_F(PhysicsJointTest, HingeDriveRespectsHardLimitAndRetargets) {
+    desc.gravity={};pin(PHYSICS_JOINT_HINGE);
+    joint.motor_enabled=joint.servo=joint.limit_enabled=true;joint.motor_target=.8;
+    joint.stiffness=60;joint.damping=12;joint.motor_max_force=10;joint.lower_limit=-.3;joint.upper_limit=.3;
+    create();step(360);EXPECT_NEAR(state.joints[0].coordinate,.3,.005);
+    joint.motor_target=-.1;ASSERT_TRUE(physics_reconfigure(world,&desc,&error));step(480);
+    EXPECT_NEAR(state.joints[0].coordinate,-.1,.005);
+}
 TEST_F(PhysicsJointTest, HingeMotorStopsAtTwistLimitWithoutSwingDrift) {
     desc.gravity={};pin(PHYSICS_JOINT_HINGE);joint.limit_enabled=true;joint.lower_limit=-.3;joint.upper_limit=.3;
     joint.motor_enabled=true;joint.motor_speed=2;joint.motor_max_force=10;create();step(240);
@@ -1499,4 +1573,104 @@ TEST_F(PhysicsCharacterTest, DescriptorAdmissionAndSharedParametersPreserveTheLi
     EXPECT_TRUE(physics_character_parameters_valid(&movement));
     movement.skin = 0;
     EXPECT_FALSE(physics_character_parameters_valid(&movement));
+}
+
+TEST_F(PhysicsJointTest, ReducedPendulumMatchesParallelAxisGravityAndAppliedTorque) {
+    desc.reduced=true;pin(PHYSICS_JOINT_HINGE);
+    bodies[1].pose.rotation=peuler({.5,0,0});
+    bodies[1].pose.position=psub(joint.frame_a.position,prot(bodies[1].pose.rotation,joint.frame_b.position));
+    create();ASSERT_EQ(physics_dofs(world),1u);
+    double tau=.4,desired=2,matrix;PhysicsCoordinate c;
+    ASSERT_TRUE(physics_dynamics(world,1,&tau,&desired,&c,&matrix,&error));
+    double mass=acos(-1.)/6,inertia=mass*1.1,gravity=mass*9.81*sin(.5);
+    EXPECT_NEAR(matrix,inertia,1e-12);EXPECT_NEAR(c.bias,gravity,1e-12);
+    EXPECT_NEAR(c.acceleration,(tau-gravity)/inertia,1e-11);
+    EXPECT_NEAR(c.inverse,gravity+desired*inertia,1e-11);
+    ASSERT_TRUE(physics_efforts(world,1,&tau,&error));step(1);
+    EXPECT_NEAR(state.bodies[1].angular_velocity.x,c.acceleration*desc.timestep,1e-11);
+    step(200);EXPECT_LT(state.joints[0].linear_error,1e-12);
+}
+TEST_F(PhysicsJointTest, ReducedFloatingBranchesMassAndInverseDynamicsAgreeAtSpeed) {
+    desc.reduced=true;desc.body_count=desc.collider_count=4;desc.joint_count=3;
+    bodies[0].motion=PHYSICS_DYNAMIC;colliders[0].size={1,1,1};
+    PhysicsJointDesc joints[3]={joint,joint,joint};desc.joints=joints;
+    for(unsigned k=0;k<3;k++) {
+        auto& j=joints[k];j.id+=k;j.body_b=k+2;j.kind=k?PHYSICS_JOINT_SPHERICAL:PHYSICS_JOINT_SIX_DOF;
+        j.frame_a.position={double(k)-1,-1,.3};j.frame_b.position={0,.3,0};
+        auto& b=bodies[k+1];b.pose.rotation=peuler({.15,.25,-.33});
+        b.pose.position=psub(j.frame_a.position,prot(b.pose.rotation,j.frame_b.position));
+        b.angular_velocity={.1,-.7,.4};b.velocity={.5,.2,-.2};
+    }
+    create();ASSERT_EQ(physics_dofs(world),18u);
+    PhysicsCoordinate c[18];double matrix[324],tau[18],desired[18];
+    for(unsigned i=0;i<18;i++)desired[i]=.17*i-.5;
+    ASSERT_TRUE(physics_dynamics(world,18,nullptr,desired,c,matrix,&error));
+    for(unsigned i=0;i<18;i++) {
+        double sum=c[i].bias;
+        for(unsigned j=0;j<18;j++) {
+            EXPECT_DOUBLE_EQ(matrix[i*18+j],matrix[j*18+i]);
+            sum+=matrix[i*18+j]*desired[j];
+        }
+        EXPECT_NEAR(sum,c[i].inverse,1e-10);tau[i]=c[i].inverse;
+    }
+    ASSERT_TRUE(physics_dynamics(world,18,tau,nullptr,c,matrix,&error));
+    for(unsigned i=0;i<18;i++)EXPECT_NEAR(c[i].acceleration,desired[i],1e-10);
+}
+TEST_F(PhysicsJointTest, ReducedFootContactTransmitsFrictionAndExternalForceToFloatingBase) {
+    desc.body_count=desc.collider_count=3;desc.reduced=true;
+    colliders[0].size={20,1,20};bodies[0].pose.position={0,-.5,0};
+    bodies[1].pose.position={0,1.5,0};bodies[2].pose.position={0,.5,0};
+    bodies[1].velocity=bodies[2].velocity={.35,0,0};
+    joint.body_a=2;joint.body_b=3;joint.kind=PHYSICS_JOINT_FIXED;joint.frame_a.position={0,-1,0};
+    create();ASSERT_EQ(physics_dofs(world),6u);step(180);
+    EXPECT_GT(state.contact_count,0u);EXPECT_NEAR(state.bodies[1].pose.position.y,1.5,.005);
+    EXPECT_NEAR(state.bodies[1].velocity.x,0,.005);EXPECT_LT(state.joints[0].linear_error,1e-12);
+    PhysicsCommand push={};push.body=3;push.kind=PHYSICS_FORCE;push.value={0,100,0};
+    ASSERT_TRUE(physics_apply(world,&push,1,&error));step(1);
+    EXPECT_GT(state.bodies[1].velocity.y,.3);
+}
+TEST_F(PhysicsJointTest, ReducedMotorStopsAndCycleRejection) {
+    desc.reduced=true;desc.gravity={};pin(PHYSICS_JOINT_HINGE);
+    joint.motor_enabled=true;joint.motor_max_force=10;joint.motor_speed=1;
+    joint.limit_enabled=true;joint.upper_limit=.3;joint.lower_limit=-.3;
+    create();step(120);EXPECT_NEAR(state.joints[0].coordinate,.3,1e-9);
+    physics_destroy(world);world=nullptr;bodies[0].motion=PHYSICS_DYNAMIC;
+    PhysicsJointDesc pair[2]={joint,joint};pair[1].id++;pair[1].body_a=2;pair[1].body_b=1;
+    desc.joints=pair;desc.joint_count=2;
+    EXPECT_FALSE(physics_create(&desc,&world,&error));EXPECT_STREQ(error.message,"cycle in reduced articulation");
+}
+TEST_F(PhysicsJointTest, ReducedSupportReactionAndTransactionalMotorState) {
+    desc.reduced=true;pin(PHYSICS_JOINT_HINGE);create();
+    double torque=.8;ASSERT_TRUE(physics_efforts(world,1,&torque,&error));
+    PhysicsJointDesc invalid=joint;invalid.body_b=1;
+    PhysicsDesc edit=desc;edit.joints=&invalid;
+    EXPECT_FALSE(physics_reconfigure(world,&edit,&error));
+    ASSERT_TRUE(physics_reconfigure(world,&desc,&error));step(1);
+    EXPECT_NEAR(state.joints[0].force.y,state.bodies[1].mass*9.81,1e-10);
+    EXPECT_NEAR(state.joints[0].torque.x,torque,1e-10);
+}
+TEST_F(PhysicsJointTest, ReducedDoublePendulumMatchesAnalyticCoriolisAndGravity) {
+    // Two unit-length links with a sphere at each midpoint. Analytic
+    // Lagrange equations include the velocity cross term of the second hinge.
+    desc.reduced=true;desc.body_count=desc.collider_count=3;
+    joint.kind=PHYSICS_JOINT_HINGE;joint.frame_b.position={0,.5,0};
+    PhysicsJointDesc hinges[2]={joint,joint};
+    hinges[1].id++;hinges[1].body_a=2;hinges[1].body_b=3;hinges[1].frame_a.position={0,-.5,0};
+    desc.joint_count=2;desc.joints=hinges;colliders[2].shape=PHYSICS_SPHERE;
+    double a=.3,b=-.65,u=1.3,v=-.7,m=acos(-1.)/6;
+    PhysicsVec pivot={},speed={};
+    for(unsigned i=1;i<=2;i++) {
+        auto& link=bodies[i];link.pose.rotation=peuler({i==1?a:a+b,0,0});
+        link.angular_velocity={i==1?u:u+v,0,0};
+        PhysicsVec half=prot(link.pose.rotation,{0,-.5,0}),rate=pcross(link.angular_velocity,half);
+        link.pose.position=padd(pivot,half);link.velocity=padd(speed,rate);
+        pivot=padd(link.pose.position,half);speed=padd(link.velocity,rate);
+    }
+    create();PhysicsCoordinate c[2];double matrix[4];
+    ASSERT_TRUE(physics_dynamics(world,2,nullptr,nullptr,c,matrix,&error));
+    EXPECT_NEAR(c[0].velocity,u,1e-12);EXPECT_NEAR(c[1].velocity,v,1e-12);
+    EXPECT_NEAR(matrix[0],m*(1.7+cos(b)),1e-12);
+    EXPECT_NEAR(matrix[1],m*(.35+.5*cos(b)),1e-12);EXPECT_NEAR(matrix[3],m*.35,1e-12);
+    EXPECT_NEAR(c[0].bias,m*(9.81*(1.5*sin(a)+.5*sin(a+b))-.5*sin(b)*(2*u*v+v*v)),1e-11);
+    EXPECT_NEAR(c[1].bias,m*(9.81*.5*sin(a+b)+.5*sin(b)*u*u),1e-11);
 }

@@ -2424,9 +2424,28 @@ TEST_F(ModelInputTest, UsdStaticTypedLayerAndArchiveOwnTheirSource) {
     EXPECT_STREQ(package.findChildElement("usdLayer").get_attr("source").cstring(),source);
 }
 
+TEST_F(ModelInputTest, UsdRelocationsDictionariesAndUnboundedLimits) {
+    Input* layer=parse("#usda 1.0\n(relocates = {</A/B>: </A/C>})\n"
+        "def Xform \"A\" (customData = { dictionary nested = { int code = 3 } }) {\n"
+        "float lower = -inf\nfloat upper = inf\n}\n","usda");
+    ASSERT_NE(layer,nullptr);
+    ASSERT_FALSE(layer->parse_failed)<<layer->parse_error_message;
+    auto root=ElementReader(layer->root);
+    auto pair=root.findChildElement("meta").get_attr("value").asArray().get(0).asElement();
+    EXPECT_STREQ(pair.get_attr("to").cstring(),"/A/C");
+    auto obj=root.findChildElement("spec");
+    auto nested=obj.childAt(0).asElement().get_attr("value").asElement();
+    EXPECT_STREQ(nested.childAt(0).asElement().get_attr("key").cstring(),"nested");
+    EXPECT_LT(obj.childAt(1).asElement().get_attr("value").asFloat(),-1e38);
+    EXPECT_GT(obj.childAt(2).asElement().get_attr("value").asFloat(),1e38);
+    Input* bad=parse("#usda 1.0\n(relocates = {</A/B> </A/C>})\n","usda");
+    ASSERT_NE(bad,nullptr);
+    EXPECT_TRUE(bad->parse_failed);
+}
+
 TEST_F(ModelInputTest, UsdRejectsTruncationAndOutOfRangeNumbers) {
     for (const char* bad : {"point3f[] points = [(0,0)]","int x = 2147483648","uint x = -1",
-            "float x = \"2\"","float[] x = [None]","uint64 x = 18446744073709551616",
+            "float x = \"2\"","float x = \"inf\"","float[] x = [None]","uint64 x = 18446744073709551616",
             "string x = \"oops","float[] x = [1,2"}) {
         SCOPED_TRACE(bad);
         StrBuf* s=strbuf_new();

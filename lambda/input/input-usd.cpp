@@ -108,15 +108,19 @@ struct Parser {
             out=wide ? b.createLong(i) : Item{.item=i32_to_item(i)};
         } else {
             double d=0;
-            if (!str_to_double(start,n,&d,&next) || next!=p) return fail("invalid numeric value");
+            // Unbounded joint limits and force caps use explicit signed infinity.
+            bool infinite=(n==3 && !memcmp(start,"inf",3)) ||
+                (n==4 && (*start=='+' || *start=='-') && !memcmp(start+1,"inf",3));
+            if (infinite) d=*start=='-' ? -INFINITY : INFINITY;
+            else if (!str_to_double(start,n,&d,&next) || next!=p || !isfinite(d)) return fail("invalid numeric value");
             size_t len=strcspn(type,"[");
             char last=len?type[len-1]:0;
             if (!strncmp(type,"float",5) || last=='f') {
-                if (fabs(d)>FLT_MAX) return fail("single precision overflow");
+                if (!infinite && fabs(d)>FLT_MAX) return fail("single precision overflow");
                 float component=(float)d;
                 out=Item{.item=f32_to_item(component)};
             } else if (!strncmp(type,"half",4) || last=='h') {
-                if (fabs(d)>65504) return fail("half precision overflow");
+                if (!infinite && fabs(d)>65504) return fail("half precision overflow");
                 out=Item{.item=f16_to_item(d)};
             } else out=b.createFloat(d);
         }
@@ -149,8 +153,29 @@ struct Parser {
                 take(';');
             }
             out=choices.final();
+        } else if (c=='{' && is(type,"relocates")) {
+            ++p;
+            auto mappings=a.ctx.builder.array();
+            while (!take('}')) {
+                if (--budget<0 || peek()!='<') return fail("expected source path in relocates");
+                Item pair=a.element("relocation");
+                a.attr(pair,"from",a.text(quoted()));
+                if (!take(':') || peek()!='<') return fail("expected destination path in relocates");
+                a.attr(pair,"to",a.text(quoted()));
+                mappings.append(pair);
+                if (!take(',') && peek()!='}') return fail("expected separator in relocates");
+            }
+            out=mappings.final();
+        } else if (c=='{' && (is(type,"customData") || is(type,"assetInfo") ||
+                is(type,"customLayerData") || is(type,"dictionary"))) {
+            ++p;
+            out=a.element("dictionary");
+            while (!take('}')) {
+                if (!field(out,false,depth+1)) return false;
+                take(';');
+            }
         } else if (c=='{') {
-            // Dictionaries, relocates and time samples retain their original text.
+            // time samples retain their original text.
             const char* start=p++;
             int nesting=1;
             while (nesting && p<end) {
@@ -170,7 +195,8 @@ struct Parser {
                 if (peek()=='(' && !metadata(out,depth+1)) return false;
             } else out=a.text(v);
         } else if (c=='"' || c=='\'') out=a.text(quoted());
-        else if (isdigit((unsigned char)c) || c=='-' || c=='+' || c=='.') return number(type,out);
+        else if (isdigit((unsigned char)c) || c=='-' || c=='+' || c=='.' ||
+            (c=='i' && end-p>=3 && !memcmp(p,"inf",3))) return number(type,out);
         else {
             const char* s=word();
             if (is(s,"true") || is(s,"false")) out=a.ctx.builder.createBool(is(s,"true"));
@@ -180,7 +206,8 @@ struct Parser {
         return !bad;
     }
     bool shape(const char* type,ItemReader v,bool array=true) {
-        if (v.isElement()) return array || fail("block inside an array");
+        if (v.isElement()) return (array && (v.asElement().hasTag("block") || is(type,"dictionary"))) ||
+            fail("unexpected block or dictionary");
         if (array && suffix(type,"[]")) {
             if (!v.isArray()) return fail("expected array value");
             for (size_t i=0;i<asset_count(v);++i)
@@ -234,7 +261,7 @@ struct Parser {
             a.attr(node,is(type,"custom")?"custom":"variability",a.text(type));
             type=word(true);
         }
-        const char* key=meta?type:word();
+        const char* key=meta?type:(peek()=='"' || peek()=='\'' ? quoted() : word());
         if (bad) return false;
         a.attr(node,"key",a.text(key));
         if (!meta) a.attr(node,"dtype",a.text(type));

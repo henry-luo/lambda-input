@@ -12,6 +12,7 @@ typedef struct PBody {
     bool sleeping,target_set;
     PhysicsPose target;
     size_t island;
+    PhysicsVec response_linear,response_angular;
     bool island_awake;
     double island_idle;
 } PBody;
@@ -25,16 +26,19 @@ typedef struct PContact {
 typedef struct PConstraintRow {
     PhysicsVec linear,angular_a,angular_b;
     double impulse,bias,gamma,lower,upper,position_error,position_cap;
-    bool position;
+    bool position,acceleration;
     unsigned key;
 } PConstraintRow;
-#define PJOINT_MAX_ROWS 8
+// Each coordinate can contribute two stops and a force-limited drive.
+#define PJOINT_MAX_ROWS 18
+typedef struct PSearch {double residual,direction,product,inverse;} PSearch;
 typedef struct PJoint {
     PhysicsJointDesc d;
     size_t a,b;
     PConstraintRow rows[PJOINT_MAX_ROWS];
     unsigned row_count,base_count,base_indices[PJOINT_MAX_ROWS];
-    double matrix[PJOINT_MAX_ROWS][PJOINT_MAX_ROWS],factor[PJOINT_MAX_ROWS][PJOINT_MAX_ROWS],base_scale[PJOINT_MAX_ROWS];
+    double matrix[PJOINT_MAX_ROWS][PJOINT_MAX_ROWS],factor[6][6],base_scale[6];
+    PSearch search[6];
     PhysicsVec anchor_a,anchor_b,arm_b,force,torque;
     double coordinate,linear_error,angular_error;
     bool broken;
@@ -55,7 +59,11 @@ struct PhysicsWorld {
     size_t contact_count,previous_count,pair_count,old_pair_count,event_count,candidates;
     uint64_t tick;
     bool faulted;
+    struct PLink* links;
+    size_t *order,dofs;
 };
+static bool pred_tree(PhysicsWorld* w,PhysicsError* e);
+static bool pred_prepare(PhysicsWorld* w,bool write,PhysicsError* e);
 static bool pjoints_geometry_valid(PhysicsWorld* world,PhysicsError* error);
 
 static bool pfail(PhysicsWorld* w,PhysicsError* e,const char* text,uint64_t id) {
@@ -299,13 +307,21 @@ static bool pccd_valid(PhysicsWorld* w,PhysicsError* e) {
 
 static bool pjoint_active(const PJoint* j) {return !j->d.disabled&&!j->broken;}
 bool physics_joint_equal(const PhysicsJointDesc* a,const PhysicsJointDesc* b) {
+    if(a->articulated!=b->articulated)return false;
+    if(a->kind==PHYSICS_JOINT_SIX_DOF)for(unsigned i=0;i<6;i++) {
+        const PhysicsJointAxis *x=a->axes+i,*y=b->axes+i;
+        if(x->lower!=y->lower||x->upper!=y->upper||x->target!=y->target||x->speed!=y->speed||
+           x->stiffness!=y->stiffness||x->damping!=y->damping||x->max_force!=y->max_force||
+           x->has_lower!=y->has_lower||x->has_upper!=y->has_upper||x->drive!=y->drive||x->acceleration!=y->acceleration)return false;
+    }
     return a->id==b->id&&a->body_a==b->body_a&&a->body_b==b->body_b&&a->kind==b->kind&&
         !memcmp(&a->frame_a,&b->frame_a,sizeof(PhysicsPose))&&!memcmp(&a->frame_b,&b->frame_b,sizeof(PhysicsPose))&&
         a->length==b->length&&a->stiffness==b->stiffness&&a->damping==b->damping&&a->lower_limit==b->lower_limit&&
         a->upper_limit==b->upper_limit&&a->cone_angle==b->cone_angle&&a->motor_speed==b->motor_speed&&
         a->motor_max_force==b->motor_max_force&&a->break_force==b->break_force&&a->break_torque==b->break_torque&&
         a->disabled==b->disabled&&a->collide_connected==b->collide_connected&&a->spring==b->spring&&
-        a->limit_enabled==b->limit_enabled&&a->motor_enabled==b->motor_enabled;
+        a->limit_enabled==b->limit_enabled&&a->motor_enabled==b->motor_enabled&&a->servo==b->servo&&
+        a->acceleration_drive==b->acceleration_drive&&a->motor_target==b->motor_target;
 }
 static bool pjoint_attached(PhysicsWorld* w,size_t body) {
     for(size_t i=0;i<w->d.joint_count;i++)if(pjoint_active(&w->joints[i])&&(w->joints[i].a==body||w->joints[i].b==body))return true;
@@ -332,22 +348,33 @@ static PJoint* pjoints_build(PhysicsWorld* w,const PhysicsJointDesc* description
         j->a=pbody(w,d->body_a);j->b=pbody(w,d->body_b);bool duplicate=false;
         for(size_t k=0;k<i;k++)duplicate|=out[k].d.id==d->id;
         const char* error=NULL;
-        if(!d->id||duplicate||(unsigned)d->kind>PHYSICS_JOINT_CONE_TWIST||j->a==SIZE_MAX||j->b==SIZE_MAX||j->a==j->b||
+        if(!d->id||duplicate||(unsigned)d->kind>PHYSICS_JOINT_SIX_DOF||j->a==SIZE_MAX||j->b==SIZE_MAX||j->a==j->b||
             !ppose(&d->frame_a)||!ppose(&d->frame_b))error="invalid joint identity, bodies or local frames";
         double values[]={d->length,d->stiffness,d->damping,d->lower_limit,d->upper_limit,d->cone_angle,d->motor_speed,
-            d->motor_max_force,d->break_force,d->break_torque};
+            d->motor_max_force,d->break_force,d->break_torque,d->motor_target};
         for(unsigned k=0;k<sizeof(values)/sizeof(values[0]);k++)if(!isfinite(values[k]))error="joint parameter outside numerical range";
         if(d->length<0||d->stiffness<0||d->damping<0||d->motor_max_force<0||d->break_force<0||d->break_torque<0)
             error="joint parameters require nonnegative lengths, coefficients and thresholds";
         bool axial=d->kind==PHYSICS_JOINT_DISTANCE||d->kind==PHYSICS_JOINT_HINGE||d->kind==PHYSICS_JOINT_PRISMATIC||d->kind==PHYSICS_JOINT_CONE_TWIST;
         if((d->limit_enabled&&(!axial||d->lower_limit>d->upper_limit))||(d->motor_enabled&&!axial)||
             (d->spring&&(d->kind!=PHYSICS_JOINT_DISTANCE||d->stiffness<=0)))error="unsupported or inconsistent joint limits, motor or spring";
+        if(d->acceleration_drive&&!d->servo)error="acceleration drive requires a motor target";
+        if(d->servo&&(!d->motor_enabled||(d->kind!=PHYSICS_JOINT_PRISMATIC&&d->kind!=PHYSICS_JOINT_HINGE)||
+            (d->stiffness==0&&d->damping==0)))error="motor target requires a hinge or slider drive with a positive gain";
         if(d->kind==PHYSICS_JOINT_DISTANCE&&(d->length<=1e-9*w->d.length_scale||
             (d->limit_enabled&&d->lower_limit<=1e-9*w->d.length_scale)||
             (d->motor_enabled&&!d->spring&&!d->limit_enabled)))error="distance joint requires positive length and a compliant/range motor mode";
         if((d->kind==PHYSICS_JOINT_HINGE||d->kind==PHYSICS_JOINT_CONE_TWIST)&&d->limit_enabled&&
             (d->lower_limit< -acos(-1.0)||d->upper_limit>acos(-1.0)))error="joint twist limits must lie within [-pi,pi]";
         if(d->kind==PHYSICS_JOINT_CONE_TWIST&&(d->cone_angle<=0||d->cone_angle>=acos(-1.0)))error="cone joint requires an angle between zero and pi";
+        if(d->kind==PHYSICS_JOINT_SIX_DOF)for(unsigned axis=0;axis<6;axis++) {
+            const PhysicsJointAxis* x=d->axes+axis;
+            if(!isfinite(x->lower)||!isfinite(x->upper)||(x->has_lower&&x->has_upper&&x->lower>x->upper)||
+                !isfinite(x->target)||!isfinite(x->speed)||!isfinite(x->max_force)||x->max_force<0||
+                !isfinite(x->stiffness)||x->stiffness<0||!isfinite(x->damping)||x->damping<0||
+                (x->drive&&x->stiffness==0&&x->damping==0)||(x->acceleration&&!x->drive))
+                error="invalid six-axis limit or motor";
+        }
         if(!error)for(size_t k=0;k<w->d.joint_count&&w->joints;k++) {
             const PJoint* old=&w->joints[k];PhysicsJointDesc definition=*d;definition.disabled=old->d.disabled;
             if(!physics_joint_equal(&definition,&old->d))continue;
@@ -398,11 +425,12 @@ bool physics_create(const PhysicsDesc* d,PhysicsWorld** result,PhysicsError* e) 
     if(!w->colliders){physics_destroy(w);return false;}
     for(size_t i=0;i<d->body_count;i++)if(!pmass(w,i,e)){physics_destroy(w);return false;}
     w->joints=pjoints_build(w,d->joints,d->joint_count,e);
-    if(!w->joints||!pccd_valid(w,e)||!pupdate(w,e)||!pjoints_prepare(w,e)){physics_destroy(w);return false;}
+    if(!w->joints||!pred_tree(w,e)||(w->d.reduced&&!pred_prepare(w,true,e))||!pccd_valid(w,e)||!pupdate(w,e)||!pjoints_prepare(w,e)){physics_destroy(w);return false;}
     PhysicsState initial;if(!physics_read(w,&initial,e)){physics_destroy(w);return false;}*result=w;return true;
 }
 void physics_destroy(PhysicsWorld* w) {
     if(!w)return;
+    mem_free(w->links);mem_free(w->order);
     mem_free(w->bodies);pcolliders_destroy(w->colliders,w->d.collider_count);mem_free(w->states);mem_free(w->proxies);mem_free(w->contacts);
     mem_free(w->previous);mem_free(w->pairs);mem_free(w->old_pairs);mem_free(w->events);mem_free(w->joints);mem_free(w->joint_states);mem_free(w);
 }
@@ -603,10 +631,13 @@ static void prow_apply(PBody* a,PBody* b,const PConstraintRow* row,double impuls
     pbody_impulse(a,pmul(row->linear,-impulse),pmul(row->angular_a,impulse));
     pbody_impulse(b,pmul(row->linear,impulse),pmul(row->angular_b,impulse));
 }
+static double prow_rate(const PConstraintRow* row,PhysicsVec va,PhysicsVec wa,PhysicsVec vb,PhysicsVec wb) {
+    return pdot(row->linear,psub(vb,va))+pdot(row->angular_a,wa)+pdot(row->angular_b,wb);
+}
 static void prow_solve(PBody* a,PBody* b,PConstraintRow* row) {
     if(!prow_awake(a,b))return;
     double effective=prow_effective(a,b,row)+row->gamma;if(effective<=0)return;
-    double speed=pdot(row->linear,psub(b->d.velocity,a->d.velocity))+pdot(row->angular_a,a->d.angular_velocity)+pdot(row->angular_b,b->d.angular_velocity);
+    double speed=prow_rate(row,a->d.velocity,a->d.angular_velocity,b->d.velocity,b->d.angular_velocity);
     double before=row->impulse;row->impulse=pclamp(before-(speed+row->bias+row->gamma*before)/effective,row->lower,row->upper);
     prow_apply(a,b,row,row->impulse-before);
 }
@@ -653,7 +684,17 @@ static double pjoint_limit_error(const PhysicsJointDesc* d,double value) {
 static PhysicsJointState pjoint_state(const PJoint* j,const PJointGeometry* g) {
     PhysicsJointState state={.id=j->d.id,.body_a=j->d.body_a,.body_b=j->d.body_b,.anchor_a=g->a.position,.anchor_b=g->b.position,
         .force=j->force,.torque=j->torque,.linear_error=g->distance,.enabled=pjoint_active(j),.broken=j->broken};
-    if(j->d.kind==PHYSICS_JOINT_DISTANCE) {
+    if(j->d.kind==PHYSICS_JOINT_SIX_DOF) {
+        state.six_dof=true;state.linear_error=0;
+        state.translation=prot(pqconj(g->a.rotation),g->delta);state.rotation_vector=g->angular;
+        for(unsigned i=0;i<6;i++) {
+            const PhysicsJointAxis* c=j->d.axes+i;
+            double value=paxis(i<3?state.translation:g->angular,i%3);
+            double error=fmax(c->has_lower?c->lower-value:0,c->has_upper?value-c->upper:0);
+            double* norm=i<3?&state.linear_error:&state.angular_error;
+            *norm=hypot(*norm,fmax(0,error));
+        }
+    } else if(j->d.kind==PHYSICS_JOINT_DISTANCE) {
         state.coordinate_valid=true;state.coordinate=g->distance;state.linear_error=j->d.limit_enabled&&!j->d.spring?pjoint_limit_error(&j->d,g->distance):fabs(g->distance-j->d.length);
     } else if(j->d.kind==PHYSICS_JOINT_PRISMATIC) {
         PhysicsVec axis=prot(g->a.rotation,pv(1,0,0));state.coordinate_valid=true;state.coordinate=pdot(g->delta,axis);
@@ -668,6 +709,7 @@ static PhysicsJointState pjoint_state(const PJoint* j,const PJointGeometry* g) {
 }
 typedef struct PJointRows {
     PhysicsWorld* world;PJoint* joint;PJointGeometry* geometry;PhysicsError* error;
+    const PhysicsJointAxis* component;
     PConstraintRow previous[PJOINT_MAX_ROWS];unsigned count;
 } PJointRows;
 static bool pjoint_row(PJointRows* build,PConstraintRow row,unsigned key,double error,double lower,double upper,bool angular,bool soft,bool speculative) {
@@ -676,9 +718,14 @@ static bool pjoint_row(PJointRows* build,PConstraintRow row,unsigned key,double 
     row.key=key;row.lower=lower;row.upper=upper;row.position=!soft;row.position_error=error;
     row.position_cap=.2*(angular?1:w->d.length_scale);double dt=w->d.timestep;
     if(soft) {
-        double coefficient=j->d.damping+dt*j->d.stiffness;
+        const PhysicsJointAxis* c=build->component;
+        double damping=c?c->damping:j->d.damping,stiffness=c?c->stiffness:j->d.stiffness;
+        double coefficient=damping+dt*stiffness;
+        row.acceleration=c?c->acceleration:j->d.acceleration_drive;
         if(!isfinite(coefficient)||coefficient<=0)return pfail(w,build->error,"joint spring coefficient outside numerical range",j->d.id);
-        row.gamma=(1/dt)/coefficient;row.bias=error*(j->d.stiffness/coefficient);
+        // implicit Euler includes the damping force at the requested velocity.
+        row.gamma=(1/dt)/coefficient;row.bias=error*(stiffness/coefficient);
+        if(c||j->d.servo)row.bias-=(c?c->speed:j->d.motor_speed)*(damping/coefficient);
     } else {
         // split recovery from allowed travel; speculative limits allow only the remaining in-range displacement.
         double recovery=pclamp(error,-.2*(angular?1:w->d.length_scale),.2*(angular?1:w->d.length_scale));
@@ -709,20 +756,50 @@ static bool pjoint_locks(PJointRows* build,bool angular,unsigned first,unsigned 
     return true;
 }
 static bool pjoint_limits(PJointRows* build,PConstraintRow row,unsigned key,double coordinate,bool angular) {
-    PhysicsJointDesc* d=&build->joint->d;if(!d->limit_enabled)return true;
-    if(d->lower_limit==d->upper_limit)return pjoint_row(build,row,key,coordinate-d->lower_limit,-DBL_MAX,DBL_MAX,angular,false,false);
-    double low=coordinate-d->lower_limit,high=coordinate-d->upper_limit;
-    return pjoint_row(build,row,key,low,0,DBL_MAX,angular,false,low>=0)&&
-        pjoint_row(build,row,key+1,high,-DBL_MAX,0,angular,false,high<=0);
+    PhysicsJointDesc* d=&build->joint->d;
+    const PhysicsJointAxis* c=build->component;
+    bool left=c?c->has_lower:d->limit_enabled,right=c?c->has_upper:d->limit_enabled;
+    double low=coordinate-(c?c->lower:d->lower_limit),high=coordinate-(c?c->upper:d->upper_limit);
+    if(left&&right&&low==high)return pjoint_row(build,row,key,low,-DBL_MAX,DBL_MAX,angular,false,false);
+    return (!left||pjoint_row(build,row,key,low,0,DBL_MAX,angular,false,low>=0))&&
+        (!right||pjoint_row(build,row,key+1,high,-DBL_MAX,0,angular,false,high<=0));
 }
-static bool pjoint_motor(PJointRows* build,PConstraintRow row,unsigned key,bool angular) {
-    PhysicsJointDesc* d=&build->joint->d;if(!d->motor_enabled)return true;
+static bool pjoint_motor(PJointRows* build,PConstraintRow row,unsigned key,bool angular,double coordinate) {
+    PhysicsJointDesc* d=&build->joint->d;const PhysicsJointAxis* c=build->component;
+    if(!(c?c->drive:d->motor_enabled))return true;
     // torque limits bound the physical vector even when the twist derivative is not a unit axis.
-    double magnitude=angular?plen(row.angular_b):plen(row.linear),bound=d->motor_max_force*build->world->d.timestep/magnitude;
+    double magnitude=angular?plen(row.angular_b):plen(row.linear),bound=(c?c->max_force:d->motor_max_force)*build->world->d.timestep/magnitude;
     if(!isfinite(bound))return pfail(build->world,build->error,"joint motor impulse outside numerical range",d->id);
+    if(c||d->servo) {
+        double error=coordinate-(c?c->target:d->motor_target);
+        if(angular&&!c)error=remainder(error,2*acos(-1.0));
+        return pjoint_row(build,row,key,error,-bound,bound,angular,true,false);
+    }
     unsigned before=build->joint->row_count;
     if(!pjoint_row(build,row,key,0,-bound,bound,angular,false,false))return false;
     build->joint->rows[before].bias=-d->motor_speed;build->joint->rows[before].position=false;return true;
+}
+// Transpose of the inverse left Jacobian of log(Ra^-1 Rb). Away from
+// the origin, an angular coordinate depends on all three angular speeds.
+static PhysicsVec protation_gradient(PhysicsVec phi,PhysicsVec axis) {
+    double angle=plen(phi),square=angle*angle;
+    double k=angle<1e-4?1.0/12+square/720:(1-.5*angle/tan(.5*angle))/square;
+    PhysicsVec cross=pcross(phi,axis);
+    return padd(axis,padd(pmul(cross,.5),pmul(pcross(phi,cross),k)));
+}
+static bool psix_rows(PJointRows* build) {
+    PJointGeometry* g=build->geometry;
+    for(unsigned i=0;i<6;i++) {
+        build->component=&build->joint->d.axes[i];
+        bool angular=i>=3;
+        PhysicsVec local=pbase(i%3);
+        PhysicsVec axis=prot(g->a.rotation,angular?protation_gradient(g->angular,local):local);
+        double value=angular?paxis(g->angular,i%3):pdot(g->delta,axis);
+        PConstraintRow row=pjoint_axis(g,axis,angular,true);
+        if(!pjoint_motor(build,row,3*i,angular,value)||
+           !pjoint_limits(build,row,3*i+1,value,angular))return false;
+    }
+    return true;
 }
 static bool pjoint_build_rows(PhysicsWorld* w,PJoint* j,PhysicsError* e) {
         PJointGeometry geometry;
@@ -731,12 +808,13 @@ static bool pjoint_build_rows(PhysicsWorld* w,PJoint* j,PhysicsError* e) {
         PJointRows build={.world=w,.joint=j,.geometry=&geometry,.error=e,.count=j->row_count};
         memcpy(build.previous,j->rows,j->row_count*sizeof(PConstraintRow));j->row_count=0;
         j->anchor_a=geometry.a.position;j->anchor_b=geometry.b.position;j->arm_b=geometry.arm_b;
+        if(j->d.kind==PHYSICS_JOINT_SIX_DOF)return psix_rows(&build);
         if(j->d.kind==PHYSICS_JOINT_DISTANCE) {
             if(geometry.distance<=1e-9*w->d.length_scale)return pfail(w,e,"distance joint anchors are coincident",j->d.id);
             PConstraintRow row=pjoint_axis(&geometry,pmul(geometry.delta,1/geometry.distance),false,false);
             if((j->d.spring||(!j->d.limit_enabled&&!j->d.motor_enabled))&&
                 !pjoint_row(&build,row,0,geometry.distance-j->d.length,-DBL_MAX,DBL_MAX,false,j->d.spring,false))return false;
-            if(!pjoint_motor(&build,row,3,false)||!pjoint_limits(&build,row,1,geometry.distance,false))return false;
+            if(!pjoint_motor(&build,row,3,false,geometry.distance)||!pjoint_limits(&build,row,1,geometry.distance,false))return false;
             return true;
         }
         bool slider=j->d.kind==PHYSICS_JOINT_PRISMATIC;
@@ -746,7 +824,7 @@ static bool pjoint_build_rows(PhysicsWorld* w,PJoint* j,PhysicsError* e) {
             if(!pjoint_locks(&build,true,0,3,slider?2:3,geometry.angular,false))return false;
             if(!slider)return true;
             PhysicsVec axis=prot(geometry.a.rotation,pv(1,0,0));PConstraintRow row=pjoint_axis(&geometry,axis,false,true);
-            if(!pjoint_motor(&build,row,7,false)||!pjoint_limits(&build,row,5,pdot(geometry.delta,axis),false))return false;
+            if(!pjoint_motor(&build,row,7,false,pdot(geometry.delta,axis))||!pjoint_limits(&build,row,5,pdot(geometry.delta,axis),false))return false;
             return true;
         }
         if(!geometry.twist_valid)return pfail(w,e,"joint swing/twist frame is singular",j->d.id);
@@ -762,7 +840,7 @@ static bool pjoint_build_rows(PhysicsWorld* w,PJoint* j,PhysicsError* e) {
             }
         }
         PConstraintRow twist=pjoint_axis(&geometry,geometry.twist_axis,true,false);
-        if(!pjoint_motor(&build,twist,limit_key+2,true)||!pjoint_limits(&build,twist,limit_key,geometry.twist,true))return false;
+        if(!pjoint_motor(&build,twist,limit_key+2,true,geometry.twist)||!pjoint_limits(&build,twist,limit_key,geometry.twist,true))return false;
     return true;
 }
 static void pbody_position(PBody* b,PhysicsVec linear,PhysicsVec angular) {
@@ -775,7 +853,10 @@ static bool pjoint_factor(PhysicsWorld* w,PJoint* j,bool position,PhysicsError* 
     PBody *a=&w->bodies[j->a],*b=&w->bodies[j->b];j->base_count=0;
     for(unsigned i=0;i<j->row_count;i++) {
         PConstraintRow* row=&j->rows[i];
-        if(row->lower==-DBL_MAX&&row->upper==DBL_MAX&&(!position||row->position))j->base_indices[j->base_count++]=i;
+        if(row->lower==-DBL_MAX&&row->upper==DBL_MAX&&(!position||row->position)) {
+            if(j->base_count==6)return pfail(w,e,"overconstrained joint block",j->d.id);
+            j->base_indices[j->base_count++]=i;
+        }
         for(unsigned k=0;k<=i;k++)j->matrix[k][i]=j->matrix[i][k]=prow_cross(a,b,row,&j->rows[k]);
     }
     for(unsigned i=0;i<j->base_count;i++) {
@@ -796,20 +877,23 @@ static bool pjoint_factor(PhysicsWorld* w,PJoint* j,bool position,PhysicsError* 
     }
     return true;
 }
+static void psymmetric_solve(unsigned count,const double factor[6][6],double* x) {
+    for(unsigned i=0;i<count;i++) {
+        for(unsigned j=0;j<i;j++)x[i]-=factor[i][j]*x[j];
+        x[i]/=factor[i][i];
+    }
+    for(unsigned i=count;i-->0;) {
+        for(unsigned j=i+1;j<count;j++)x[i]-=factor[j][i]*x[j];
+        x[i]/=factor[i][i];
+    }
+}
 static void pjoint_base_solve(const PJoint* j,const double input[PJOINT_MAX_ROWS],double output[PJOINT_MAX_ROWS]) {
-    double forward[PJOINT_MAX_ROWS];
-    for(unsigned i=0;i<j->base_count;i++) {
-        double value=input[i]/j->base_scale[i];for(unsigned k=0;k<i;k++)value-=j->factor[i][k]*forward[k];
-        forward[i]=value/j->factor[i][i];
-    }
-    for(unsigned i=j->base_count;i>0;i--) {
-        unsigned row=i-1;double value=forward[row];for(unsigned k=row+1;k<j->base_count;k++)value-=j->factor[k][row]*output[k];
-        output[row]=value/j->factor[row][row];
-    }
+    for(unsigned i=0;i<j->base_count;i++)output[i]=input[i]/j->base_scale[i];
+    psymmetric_solve(j->base_count,j->factor,output);
     for(unsigned i=0;i<j->base_count;i++)output[i]/=j->base_scale[i];
 }
 static double prow_speed(PBody* a,PBody* b,const PConstraintRow* row) {
-    return pdot(row->linear,psub(b->d.velocity,a->d.velocity))+pdot(row->angular_a,a->d.angular_velocity)+pdot(row->angular_b,b->d.angular_velocity);
+    return prow_rate(row,a->d.velocity,a->d.angular_velocity,b->d.velocity,b->d.angular_velocity);
 }
 static void pjoint_delta(PBody* a,PBody* b,const PConstraintRow* row,double delta,bool position) {
     if(position) {
@@ -837,11 +921,16 @@ static bool pjoint_block_solve(PhysicsWorld* w,PJoint* j,bool position,PhysicsEr
         for(unsigned i=0;i<j->base_count;i++)right[i]=j->matrix[index][j->base_indices[i]];
         pjoint_base_solve(j,right,solved);
         // eliminate bilateral reactions so a limit/motor uses inertia about the constrained anchor.
-        double effective=j->matrix[index][index]+(position?0:row->gamma);
+        double effective=j->matrix[index][index];
         for(unsigned i=0;i<j->base_count;i++)effective-=right[i]*solved[i];
+        // acceleration gain is independent of the effective mass after locked axes are eliminated.
+        double gamma=position?0:row->gamma;
+        if(row->acceleration&&gamma>0)gamma*=fmax(0,effective);
+        effective+=gamma;
+        if(!isfinite(effective))return pfail(w,e,"joint drive outside numerical range",j->d.id);
         double residual=target[index];
         if(position){for(unsigned i=0;i<j->row_count;i++)residual+=j->matrix[index][i]*impulse[i];}
-        else residual+=prow_speed(a,b,row)+row->gamma*impulse[index];
+        else residual+=prow_speed(a,b,row)+gamma*impulse[index];
         double next;
         if(effective<=128*DBL_EPSILON*j->matrix[index][index]) {
             if(row->lower<=-DBL_MAX||row->upper>=DBL_MAX)return pfail(w,e,"joint constrained row is singular",j->d.id);
@@ -861,6 +950,7 @@ static bool pjoint_prepare(PhysicsWorld* w,PJoint* j,PhysicsError* e) {
     return pjoint_build_rows(w,j,e)&&pjoint_factor(w,j,false,e);
 }
 static bool pjoints_prepare(PhysicsWorld* w,PhysicsError* e) {
+    if(w->d.reduced)return pjoints_geometry_valid(w,e);
     for(size_t i=0;i<w->d.joint_count;i++)if(!pjoint_prepare(w,&w->joints[i],e))return false;
     return true;
 }
@@ -899,9 +989,93 @@ static void pjoints_warm(PhysicsWorld* w) {
         if(prow_awake(a,b))for(unsigned k=0;k<j->row_count;k++)prow_apply(a,b,&j->rows[k],j->rows[k].impulse);
     }
 }
+// Solve all articulated bilateral rows simultaneously. The product J M^-1 J^T
+// scatters impulses to shared links, then gathers the change at each anchor.
+// No dense global matrix or allocation is needed, including on branched rigs.
+static bool part_active(PhysicsWorld* w,PJoint* j) {
+    return j->d.articulated&&j->base_count&&prow_awake(w->bodies+j->a,w->bodies+j->b);
+}
+static bool part_solve(PhysicsWorld* w,PhysicsError* e) {
+    size_t count=0;
+    double norm=0;
+    for(size_t i=0;i<w->d.joint_count;i++) {
+        PJoint* j=w->joints+i;if(!part_active(w,j))continue;
+        count+=j->base_count;
+        for(unsigned k=0;k<j->base_count;k++) {
+            PConstraintRow* row=&j->rows[j->base_indices[k]];
+            PSearch* s=j->search+k;
+            s->residual=-(prow_speed(w->bodies+j->a,w->bodies+j->b,row)+row->bias+row->gamma*row->impulse);
+            s->inverse=1/(j->base_scale[k]*j->base_scale[k]);
+            s->direction=s->residual*s->inverse;
+            norm+=s->direction*s->residual;
+        }
+    }
+    if(!isfinite(norm))return pfail(w,e,"articulation residual outside numerical range",0);
+    double tolerance=norm*1e-22;
+    // Preconditioned conjugate gradients, bounded per solver sweep. Contact,
+    // limit and drive rows feed the next sweep through the link velocities.
+    for(size_t iter=0;iter<count&&iter<96&&norm>tolerance;iter++) {
+        for(size_t i=0;i<w->d.body_count;i++) {
+            PBody* b=w->bodies+i;b->response_linear=b->response_angular=pv(0,0,0);
+        }
+        for(size_t i=0;i<w->d.joint_count;i++) {
+            PJoint* j=w->joints+i;if(!part_active(w,j))continue;
+            PBody *a=w->bodies+j->a,*b=w->bodies+j->b;
+            for(unsigned k=0;k<j->base_count;k++) {
+                const PConstraintRow* row=&j->rows[j->base_indices[k]];
+                double p=j->search[k].direction;
+                a->response_linear=psub(a->response_linear,pmul(row->linear,p));
+                b->response_linear=padd(b->response_linear,pmul(row->linear,p));
+                a->response_angular=padd(a->response_angular,pmul(row->angular_a,p));
+                b->response_angular=padd(b->response_angular,pmul(row->angular_b,p));
+            }
+        }
+        for(size_t i=0;i<w->d.body_count;i++) {
+            PBody* b=w->bodies+i;
+            b->response_linear=pmul(b->response_linear,b->inverse_mass);
+            b->response_angular=pinverse(b,b->response_angular);
+        }
+        double product=0;
+        for(size_t i=0;i<w->d.joint_count;i++) {
+            PJoint* j=w->joints+i;if(!part_active(w,j))continue;
+            PBody *a=w->bodies+j->a,*b=w->bodies+j->b;
+            for(unsigned k=0;k<j->base_count;k++) {
+                PSearch* s=j->search+k;
+                const PConstraintRow* row=&j->rows[j->base_indices[k]];
+                s->product=prow_rate(row,a->response_linear,a->response_angular,b->response_linear,b->response_angular)+row->gamma*s->direction;
+                product+=s->direction*s->product;
+            }
+        }
+        if(!isfinite(product))return pfail(w,e,"articulation response outside numerical range",0);
+        if(product<=DBL_EPSILON*norm)break;
+        double step=norm/product,next=0;
+        for(size_t i=0;i<w->d.joint_count;i++) {
+            PJoint* j=w->joints+i;if(!part_active(w,j))continue;
+            for(unsigned k=0;k<j->base_count;k++) {
+                PSearch* s=j->search+k;
+                PConstraintRow* row=&j->rows[j->base_indices[k]];
+                double delta=step*s->direction;
+                row->impulse+=delta;
+                prow_apply(w->bodies+j->a,w->bodies+j->b,row,delta);
+                s->residual-=step*s->product;
+                next+=s->residual*s->residual*s->inverse;
+            }
+        }
+        if(!isfinite(next))return pfail(w,e,"articulation impulse outside numerical range",0);
+        for(size_t i=0;i<w->d.joint_count;i++) {
+            PJoint* j=w->joints+i;if(!part_active(w,j))continue;
+            for(unsigned k=0;k<j->base_count;k++) {
+                PSearch* s=j->search+k;
+                s->direction=s->residual*s->inverse+(next/norm)*s->direction;
+            }
+        }
+        norm=next;
+    }
+    return true;
+}
 static bool pjoints_solve(PhysicsWorld* w,PhysicsError* e) {
     for(size_t i=0;i<w->d.joint_count;i++)if(!pjoint_block_solve(w,&w->joints[i],false,e))return false;
-    return true;
+    return part_solve(w,e);
 }
 static bool pjoints_finish(PhysicsWorld* w,PhysicsError* e) {
     for(size_t i=0;i<w->d.joint_count;i++) {
@@ -918,6 +1092,8 @@ static bool pjoints_finish(PhysicsWorld* w,PhysicsError* e) {
     }
     return true;
 }
+#include "physics_reduced.inc"
+
 static double peffective(PBody* a,PBody* b,PhysicsVec ra,PhysicsVec rb,PhysicsVec n) {
     PConstraintRow row=prow_linear(n,ra,rb);return prow_effective(a,b,&row);
 }
@@ -944,26 +1120,41 @@ static bool psolve(PhysicsWorld* w,PContact* contacts,size_t count,bool warm,Phy
         // sleeping/fixed pairs retain their cache without applying it again to an inactive body.
         if((a->sleeping||a->d.motion==PHYSICS_FIXED)&&(b->sleeping||b->d.motion==PHYSICS_FIXED))continue;
         PhysicsVec impulse=padd(pmul(c->normal,c->impulse),c->friction_impulse);
-        pimpulse(a,pmul(impulse,-1),ra);pimpulse(b,impulse,rb);
+        if(w->d.reduced) {
+            PConstraintRow row=prow_linear(impulse,ra,rb);
+            pred_response(w,a,b,&row);pred_apply(w,1);
+        } else {pimpulse(a,pmul(impulse,-1),ra);pimpulse(b,impulse,rb);}
     }
-    if(warm)pjoints_warm(w);
+    if(warm&&!w->d.reduced)pjoints_warm(w);
     for(unsigned iteration=0;iteration<w->d.iterations;iteration++) {
     for(size_t i=0;i<count;i++) {
         PContact* c=&contacts[i];PCollider *ca=&w->colliders[c->a],*cb=&w->colliders[c->b];PBody *a=&w->bodies[ca->body],*b=&w->bodies[cb->body];
         if((a->sleeping||a->d.motion==PHYSICS_FIXED)&&(b->sleeping||b->d.motion==PHYSICS_FIXED))continue;
         PhysicsVec ra=psub(c->point,pcentre(a)),rb=psub(c->point,pcentre(b)),relative=psub(pvelocity(b,rb),pvelocity(a,ra));
         PConstraintRow normal=prow_linear(c->normal,ra,rb);normal.impulse=c->impulse;normal.bias=-c->bounce;normal.upper=DBL_MAX;
-        prow_solve(a,b,&normal);c->impulse=normal.impulse;PhysicsVec impulse;
+        if(w->d.reduced) {
+            normal.bias-=.15*fmax(0,c->depth-.001*w->d.length_scale)/w->d.timestep;
+            pred_row(w,a,b,&normal);
+        } else prow_solve(a,b,&normal);
+        c->impulse=normal.impulse;PhysicsVec impulse;
         relative=psub(pvelocity(b,rb),pvelocity(a,ra));PhysicsVec tangent=psub(relative,pmul(c->normal,pdot(relative,c->normal)));
         double speed=plen(tangent);if(speed>1e-12) {
-            tangent=pmul(tangent,1/speed);double denom=peffective(a,b,ra,rb,tangent);
+            tangent=pmul(tangent,1/speed);
+            PConstraintRow row=prow_linear(tangent,ra,rb);
+            double denom=w->d.reduced?pred_response(w,a,b,&row):peffective(a,b,ra,rb,tangent);
+            if(denom<=DBL_EPSILON)continue;
             PhysicsVec next=psub(c->friction_impulse,pmul(tangent,speed/denom));
             double limit=(sqrt(ca->d.friction)*sqrt(cb->d.friction))*c->impulse,length=plen(next);if(length>limit)next=pmul(next,limit/length);
-            impulse=psub(next,c->friction_impulse);c->friction_impulse=next;pimpulse(a,pmul(impulse,-1),ra);pimpulse(b,impulse,rb);
+            impulse=psub(next,c->friction_impulse);c->friction_impulse=next;
+            if(w->d.reduced) {
+                row=prow_linear(impulse,ra,rb);pred_response(w,a,b,&row);pred_apply(w,1);
+            } else {pimpulse(a,pmul(impulse,-1),ra);pimpulse(b,impulse,rb);}
         }
     }
-    if(warm&&!pjoints_solve(w,e))return false;
+    if(w->d.reduced)pred_constraints(w);
+    else if(warm&&!pjoints_solve(w,e))return false;
     }
+    if(w->d.reduced)return true;
     // positional correction is separate from velocity impulses, so resting contacts add no kinetic energy.
     for(size_t i=0;i<count;i++) {
         PContact* c=&contacts[i];PBody *a=&w->bodies[w->colliders[c->a].body],*b=&w->bodies[w->colliders[c->b].body];
@@ -974,6 +1165,13 @@ static bool psolve(PhysicsWorld* w,PContact* contacts,size_t count,bool warm,Phy
     return true;
 }
 
+static bool pjoint_powered(const PhysicsJointDesc* d) {
+    if(d->kind==PHYSICS_JOINT_SIX_DOF)for(unsigned i=0;i<6;i++) {
+        const PhysicsJointAxis* axis=d->axes+i;
+        if(axis->drive&&axis->max_force>0&&(axis->stiffness>0||axis->speed!=0))return true;
+    }
+    return d->motor_enabled&&d->motor_max_force>0&&(d->motor_speed!=0||(d->servo&&d->stiffness>0));
+}
 static size_t pisland_root(PhysicsWorld* w,size_t body) {
     size_t root=body;while(w->bodies[root].island!=root)root=w->bodies[root].island;
     while(w->bodies[body].island!=body){size_t next=w->bodies[body].island;w->bodies[body].island=root;body=next;}
@@ -993,7 +1191,7 @@ static void pislands_wake(PhysicsWorld* w) {
         PJoint* j=&w->joints[i];if(!pjoint_active(j))continue;PBody *a=&w->bodies[j->a],*b=&w->bodies[j->b];
         bool moving_a=!a->inverse_mass&&(plen(a->d.velocity)>0||plen(a->d.angular_velocity)>0);
         bool moving_b=!b->inverse_mass&&(plen(b->d.velocity)>0||plen(b->d.angular_velocity)>0);
-        bool motor=j->d.motor_enabled&&j->d.motor_speed!=0&&j->d.motor_max_force>0;
+        bool motor=pjoint_powered(&j->d);
         if(a->inverse_mass&&(moving_b||motor))w->bodies[pisland_root(w,j->a)].island_awake=true;
         if(b->inverse_mass&&(moving_a||motor))w->bodies[pisland_root(w,j->b)].island_awake=true;
     }
@@ -1006,7 +1204,7 @@ static void pislands_sleep(PhysicsWorld* w) {
         PBody* root=&w->bodies[pisland_root(w,i)];root->island_idle=fmin(root->island_idle,w->bodies[i].idle);
     }
     for(size_t i=0;i<w->d.joint_count;i++) {
-        PJoint* j=&w->joints[i];if(!pjoint_active(j)||!j->d.motor_enabled||j->d.motor_speed==0||j->d.motor_max_force==0)continue;
+        PJoint* j=&w->joints[i];if(!pjoint_active(j)||!pjoint_powered(&j->d))continue;
         if(w->bodies[j->a].inverse_mass)w->bodies[pisland_root(w,j->a)].island_idle=0;
         if(w->bodies[j->b].inverse_mass)w->bodies[pisland_root(w,j->b)].island_idle=0;
     }
@@ -1193,12 +1391,16 @@ static bool pconfigure(PhysicsWorld* w,const PhysicsBodyDesc* bodies,size_t body
         w->d.gravity=*gravity;for(size_t i=0;i<body_count;i++)if(w->bodies[i].inverse_mass)pwake(&w->bodies[i]);
     }
     // commands run against staged owners, so even a numerical fault cannot invalidate the old published views.
-    if(valid)valid=pccd_valid(w,e)&&(command_count?physics_apply(w,commands,command_count,e):pupdate(w,e))&&pjoints_prepare(w,e);
+    PLink* prior_links=w->links;size_t* prior_order=w->order;size_t prior_dofs=w->dofs;
+    w->links=NULL;w->order=NULL;
+    if(valid)valid=pred_tree(w,e)&&pccd_valid(w,e)&&(command_count?physics_apply(w,commands,command_count,e):pupdate(w,e))&&pjoints_prepare(w,e);
     if(!valid) {
         memcpy(w->bodies,bodies_before,body_count*sizeof(PBody));w->colliders=colliders_before;
         if(w->joints!=joints_before){mem_free(w->joints);mem_free(w->joint_states);}
         w->joints=joints_before;w->d.joint_count=count_before;w->joint_states=states_before;
         mem_free(w->states);w->states=snapshots_before;w->d.gravity=gravity_before;w->previous_count=previous_count;
+        mem_free(w->links);mem_free(w->order);
+        w->links=prior_links;w->order=prior_order;w->dofs=prior_dofs;
         w->faulted=false;pupdate(w,NULL);
     }
     if(valid) {
@@ -1234,6 +1436,12 @@ static bool pconfigure(PhysicsWorld* w,const PhysicsBodyDesc* bodies,size_t body
     }
     mem_free(bodies_before);pcolliders_destroy(valid?colliders_before:replacement,collider_count);
     if(!valid)return false;
+    if(prior_links)for(size_t i=0;i<body_count;i++) {
+        PLink *old=prior_links+i,*now=w->links+i;
+        if((!old->joint&&!now->joint)||(old->joint&&now->joint&&physics_joint_equal(&old->joint->d,&now->joint->d)))
+            memcpy(now->effort,old->effort,sizeof(now->effort));
+    }
+    mem_free(prior_links);mem_free(prior_order);
     if(w->joints!=joints_before){mem_free(joints_before);mem_free(states_before);}
     mem_free(snapshots_before);
     PhysicsState updated;return physics_read(w,&updated,e);
@@ -1243,7 +1451,7 @@ bool physics_configure(PhysicsWorld* w,const PhysicsBodyDesc* bodies,size_t body
     return pconfigure(w,bodies,body_count,colliders,collider_count,NULL,0,false,NULL,NULL,0,e);
 }
 bool physics_reconfigure_commands(PhysicsWorld* w,const PhysicsDesc* d,const PhysicsCommand* commands,size_t count,PhysicsError* e) {
-    if(!w||!d||!pfinite(d->gravity)||d->timestep!=w->d.timestep||d->length_scale!=w->d.length_scale||d->iterations!=w->d.iterations||
+    if(!w||!d||d->reduced!=w->d.reduced||!pfinite(d->gravity)||d->timestep!=w->d.timestep||d->length_scale!=w->d.length_scale||d->iterations!=w->d.iterations||
         d->contact_limit!=w->d.contact_limit||d->event_limit!=w->d.event_limit)return pfail(w,e,"physics reconfiguration changes world structure",0);
     return pconfigure(w,d->bodies,d->body_count,d->colliders,d->collider_count,d->joints,d->joint_count,true,&d->gravity,commands,count,e);
 }
@@ -1277,31 +1485,39 @@ bool physics_step(PhysicsWorld* w,size_t ticks,PhysicsState* out,PhysicsError* e
                 double length=hypot(hypot(dq.x,dq.y),dq.z);b->d.angular_velocity=b->target_set&&length>1e-12?pmul(pv(dq.x,dq.y,dq.z),2*atan2(length,dq.w)/(length*dt)):pv(0,0,0);
             }
         }
-        if(w->d.joint_count) {
+        if(w->d.reduced) {
+            if(!pred_accelerate(w,e)||!pdetect(w,e)||!psolve(w,w->contacts,w->contact_count,true,e)||
+               !ppublish_pairs(w,e)||!pjoints_finish(w,e)||!pred_reactions(w,e)){
+                w->event_count=completed_events;w->faulted=true;return false;
+            }
+            pred_advance(w,dt);
+        } else {
+            if(w->d.joint_count) {
+                if(!pdetect(w,e)){w->event_count=completed_events;w->faulted=true;return false;}
+                pislands_wake(w);
+            }
+            for(size_t i=0;i<w->d.body_count;i++) {
+                PBody* b=&w->bodies[i];if(b->d.motion!=PHYSICS_DYNAMIC||b->sleeping)continue;
+                b->d.velocity=pmul(padd(b->d.velocity,pmul(padd(pmul(w->d.gravity,b->d.gravity_scale),pmul(b->force,b->inverse_mass)),dt)),1/(1+b->d.linear_damping*dt));
+                PhysicsVec local_w=prot(pqconj(b->d.pose.rotation),b->d.angular_velocity);
+                PhysicsVec gyro=prot(b->d.pose.rotation,pcross(local_w,pmat(b->inertia,local_w)));
+                b->d.angular_velocity=pmul(padd(b->d.angular_velocity,pmul(pinverse(b,psub(b->torque,gyro)),dt)),1/(1+b->d.angular_damping*dt));
+                b->force=b->torque=pv(0,0,0);
+            }
             if(!pdetect(w,e)){w->event_count=completed_events;w->faulted=true;return false;}
-            pislands_wake(w);
+            if(!pjoints_prepare(w,e)){w->event_count=completed_events;w->faulted=true;return false;}
+            if(!psolve(w,w->contacts,w->contact_count,true,e)){w->event_count=completed_events;w->faulted=true;return false;}
+            if(!pccd_move(w,dt,e)||!pjoints_project(w,e)||!ppublish_pairs(w,e)||!pjoints_finish(w,e)){w->event_count=completed_events;w->faulted=true;return false;}
         }
-        for(size_t i=0;i<w->d.body_count;i++) {
-            PBody* b=&w->bodies[i];if(b->d.motion!=PHYSICS_DYNAMIC||b->sleeping)continue;
-            b->d.velocity=pmul(padd(b->d.velocity,pmul(padd(pmul(w->d.gravity,b->d.gravity_scale),pmul(b->force,b->inverse_mass)),dt)),1/(1+b->d.linear_damping*dt));
-            PhysicsVec local_w=prot(pqconj(b->d.pose.rotation),b->d.angular_velocity);
-            PhysicsVec gyro=prot(b->d.pose.rotation,pcross(local_w,pmat(b->inertia,local_w)));
-            b->d.angular_velocity=pmul(padd(b->d.angular_velocity,pmul(pinverse(b,psub(b->torque,gyro)),dt)),1/(1+b->d.angular_damping*dt));
-            b->force=b->torque=pv(0,0,0);
-        }
-        if(!pdetect(w,e)){w->event_count=completed_events;w->faulted=true;return false;}
-        if(!pjoints_prepare(w,e)){w->event_count=completed_events;w->faulted=true;return false;}
-        if(!psolve(w,w->contacts,w->contact_count,true,e)){w->event_count=completed_events;w->faulted=true;return false;}
-        if(!pccd_move(w,dt,e)||!pjoints_project(w,e)||!ppublish_pairs(w,e)||!pjoints_finish(w,e)){w->event_count=completed_events;w->faulted=true;return false;}
         for(size_t i=0;i<w->d.body_count;i++) {
             PBody* b=&w->bodies[i];if(b->d.motion==PHYSICS_FIXED||b->sleeping)continue;
             if(b->d.motion==PHYSICS_KINEMATIC_POSITION&&b->target_set){b->d.pose=b->target;b->target_set=false;}
-            if(b->d.motion==PHYSICS_DYNAMIC) {
+            if(!w->d.reduced&&b->d.motion==PHYSICS_DYNAMIC) {
                 bool still=plen(b->d.velocity)<0.02*w->d.length_scale&&plen(b->d.angular_velocity)<0.02;
                 b->idle=still?b->idle+dt:0;if(!w->d.joint_count&&b->idle>0.5){b->sleeping=true;b->d.velocity=b->d.angular_velocity=pv(0,0,0);}
             }
         }
-        pislands_sleep(w);
+        if(!w->d.reduced)pislands_sleep(w);
         // bounds and snapshots publish together; faulted reads retain the last completed body states.
         if(!pupdate(w,e)){w->event_count=completed_events;return false;}
         // only whole completed ticks become visible to readers and event consumers.
