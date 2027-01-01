@@ -48,6 +48,7 @@ struct ZipWriteOptions {
     bool deterministic;
     ZipLimits limits;
     Archive* preserve_archive;
+    bool align_data_64;           // USDZ requires aligned member data, including the first layer
 };
 
 ZipWriteOptions zip_default_write_options();

@@ -687,13 +687,23 @@ bool zip_write_entries(const ArrayList* entries, const ZipWriteOptions* requeste
         write_le32(local + 18, wide ? UINT32_MAX : 0);
         write_le32(local + 22, wide ? UINT32_MAX : (uint32_t)source->length);
         write_le16(local + 26, (uint16_t)name->length);
-        write_le16(local + 28, wide ? 20 : 0);
+        // A local extra field includes its own four-byte tag/length header.
+        uint16_t extra_length = wide ? 20 : 0;
+        unsigned padding = options.align_data_64 ? (64 - ((offset + 30 + name->length + extra_length) % 64)) % 64 : 0;
+        if (padding && padding < 4) padding += 64;
+        write_le16(local + 28, extra_length + padding);
         ok = zip_append_bytes(out, local, 30, options.limits.archive_bytes, error) &&
             zip_append_bytes(out, name->str, name->length, options.limits.archive_bytes, error);
         if (wide) {
             write_le16(local, 1); write_le16(local + 2, 16);
             write_le64(local + 4, source->length); write_le64(local + 12, 0);
             ok = ok && zip_append_bytes(out, local, 20, options.limits.archive_bytes, error);
+        }
+        if (padding) {
+            uint8_t pad[68] = {};
+            write_le16(pad, 0x1986);
+            write_le16(pad + 2, padding - 4);
+            ok = ok && zip_append_bytes(out, pad, padding, options.limits.archive_bytes, error);
         }
         uint64_t start = out->length;
         ok = ok && (method == 0

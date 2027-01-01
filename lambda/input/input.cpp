@@ -2481,6 +2481,8 @@ extern "C" Input* input_from_source_n_with_deferred_tex(const char* source,
 #ifndef LAMBDA_NO_PDF
         if (eps_source_expected(pathname, source, source_len)) effective_type = "eps";
 #endif
+        if (!effective_type && str_iends_with_const(pathname, strlen(pathname), ".usdz")) effective_type = "usdz";
+        if (!effective_type && source_len >= 9 && !memcmp(source, "#usda 1.0", 9)) effective_type = "usda";
         if (!effective_type && detected_archive != ARCHIVE_UNKNOWN)
             effective_type = archive_format_name(detected_archive);
         if (!effective_type && detected_graph_flavor) effective_type = "graph";
@@ -2594,6 +2596,8 @@ extern "C" Input* input_from_source_n_with_deferred_tex(const char* source,
         else if (strcmp(effective_type, "xhtml") == 0) {
             parse_xhtml_document(input, source, source_len);
         }
+        else if (!strcmp(effective_type, "usda") || !strcmp(effective_type, "usdz"))
+            input_nurbs_usd(input, source, source_len, !strcmp(effective_type, "usdz"));
         else if (strcmp(effective_type, "scene3d-asset") == 0)
             input_scene3d_asset(input, source, source_len, flavor ? flavor->chars : nullptr);
         else if (strcmp(effective_type, "glb-document") == 0)
