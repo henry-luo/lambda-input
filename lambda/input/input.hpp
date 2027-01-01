@@ -157,6 +157,10 @@ bool input_parse_source_exact(const char* type, Input* input, const char* source
 bool input_supports_scoped_value_parse(const char* type);
 bool input_parse_value_n(Input* input, const char* source, size_t length,
     const char* type, const InputParseOptions* options = NULL);
+// general dispatch into a caller-owned Input, including automatic type detection.
+bool input_parse_source_n(Input* input, const char* source, size_t length,
+    String* type, String* flavor, const InputParseOptions* options = NULL,
+    const char** deferred_tex_type = NULL);
 Input* input_from_source_n(const char* source, size_t source_len, Url* url,
     String* type, String* flavor);
 Input* input_from_source_n_with_name_parent(const char* source, size_t source_len,
