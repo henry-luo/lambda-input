@@ -2393,3 +2393,47 @@ TEST_F(ModelInputTest, MToonMatcapDoesNotRequireMeshUvCoordinates) {
     ASSERT_GE(materials.size(),1u);EXPECT_FALSE(materials[0].get_attr("mtoon-matcap-texture").isNull());
     EXPECT_STREQ(materials[0].get_attr("mtoon-matcap").cstring(),"#ffffff");
 }
+
+TEST_F(ModelInputTest, UsdStaticTypedLayerAndArchiveOwnTheirSource) {
+    const char* source="#usda 1.0\n(defaultPrim = \"Root\")\ndef Xform \"Root\" {\n"
+        "custom uint64 inventory:id = 18446744073709551615\n"
+        "custom point3f[] inspection:marks = []\n"
+        "float2[] primvars:st = [(0,1)] (interpolation = \"vertex\")\n"
+        "custom token label = \"\"\n"
+        "custom int64 low = -9223372036854775808\n}\n";
+    Input* layer=parse(source,"usda");
+    ASSERT_NE(layer,nullptr);
+    ASSERT_FALSE(layer->parse_failed)<<layer->parse_error_message;
+    auto obj=ElementReader(layer->root).findChildElement("spec");
+    ASSERT_EQ(obj.childCount(),5);
+    EXPECT_EQ(obj.childAt(0).asElement().get_attr("value").asUInt64(),UINT64_MAX);
+    EXPECT_STREQ(obj.childAt(1).asElement().get_attr("dtype").cstring(),"point3f[]");
+    EXPECT_TRUE(obj.childAt(1).asElement().get_attr("value").isArray());
+    EXPECT_STREQ(obj.childAt(2).asElement().findChildElement("meta").get_attr("value").cstring(),"vertex");
+    EXPECT_STREQ(obj.childAt(3).asElement().get_attr("value").cstring(),"");
+    EXPECT_EQ(obj.childAt(4).asElement().get_attr("value").asInt(),INT64_MIN);
+    StrBuf* bytes=strbuf_new();
+    const char* reason=nullptr;
+    ASSERT_TRUE(format_usd(layer->root,true,bytes,&reason))<<reason;
+    Input* zip=parse(bytes->str,"usdz","model.usdz",bytes->length);
+    strbuf_free(bytes);
+    ASSERT_NE(zip,nullptr);
+    ASSERT_FALSE(zip->parse_failed)<<zip->parse_error_message;
+    auto package=ElementReader(zip->root);
+    EXPECT_STREQ(package.get_attr("root").cstring(),"model.usda");
+    EXPECT_STREQ(package.findChildElement("usdLayer").get_attr("source").cstring(),source);
+}
+
+TEST_F(ModelInputTest, UsdRejectsTruncationAndOutOfRangeNumbers) {
+    for (const char* bad : {"point3f[] points = [(0,0)]","int x = 2147483648","uint x = -1",
+            "float x = \"2\"","float[] x = [None]","uint64 x = 18446744073709551616",
+            "string x = \"oops","float[] x = [1,2"}) {
+        SCOPED_TRACE(bad);
+        StrBuf* s=strbuf_new();
+        strbuf_append_format(s,"#usda 1.0\ndef Xform \"Root\" {\n%s\n}\n",bad);
+        Input* input=parse(s->str,"usda");
+        strbuf_free(s);
+        ASSERT_NE(input,nullptr);
+        EXPECT_TRUE(input->parse_failed);
+    }
+}

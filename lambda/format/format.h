@@ -48,6 +48,7 @@ String* format_mark(Pool* pool, Item root_item);
 String* format_gltf(Pool* pool, Item root_item);
 bool format_gltf_bytes(Item root_item, bool binary, struct StrBuf* out, const char** error);
 bool format_nurbs_usd(Item root_item, bool package, struct StrBuf* out, const char** error);
+bool format_usd(Item root_item, bool package, struct StrBuf* out, const char** error);
 
 // StringBuf variants (internal — prefer String* versions above)
 void format_json_to_strbuf(StringBuf* sb, Item root_item);

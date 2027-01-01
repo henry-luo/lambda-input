@@ -645,7 +645,8 @@ bool zip_write_entries(const ArrayList* entries, const ZipWriteOptions* requeste
     if (ok && options.preserve_archive && ordered->length > 1)
         qsort(ordered->data, ordered->length, sizeof(void*), zip_original_order);
     if (ok && options.deterministic && ordered->length > 1) {
-        qsort(ordered->data, ordered->length, sizeof(void*), zip_output_order);
+        int start = options.root_first ? 1 : 0;
+        qsort(ordered->data + start, ordered->length - start, sizeof(void*), zip_output_order);
     }
     strbuf_reset(out);
     bool wide_archive = options.force_zip64 || entries->length >= UINT16_MAX;
